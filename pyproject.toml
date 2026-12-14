@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pxcs"
-version = "1.6.0"
+version = "1.7.0"
 description = "Picture eXtreme Compression Set: an archive format for image collections"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -35,4 +35,4 @@ pxcs = "pxcs:main"
 
 [tool.setuptools]
 py-modules = ["pxc", "pxcs"]
-packages = ["pxc_core", "pxcs_core"]
+packages = ["pxc_core", "pxcs_core", "pxcs_core.creation"]

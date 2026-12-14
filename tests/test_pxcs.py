@@ -403,11 +403,13 @@ class PxcsTests(unittest.TestCase):
     def test_normal_archive_name(self) -> None:
         folder = Path(r"C:\data\summer\main\2021")
         self.assertEqual(
-            _normal_archive_name(folder, 3), "summer_main_2021.pxcs"
+            _normal_archive_name(folder), "2021.pxcs"
         )
         self.assertEqual(
-            _normal_archive_name(folder, 2), "main_2021.pxcs"
+            _normal_archive_name(Path(r"D:\Downloads\[作者]ご依頼絵 差分まとめ\\")),
+            "[作者]ご依頼絵 差分まとめ.pxcs",
         )
+        self.assertEqual(_normal_archive_name(Path(r"D:\Downloads\set.v2")), "set.v2.pxcs")
 
     def test_filename_hash_helpers(self) -> None:
         # 防止测试文件本身被误当作图片；同时验证文件哈希路径。

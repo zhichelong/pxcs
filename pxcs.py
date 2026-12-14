@@ -1,5 +1,5 @@
 ﻿#!/usr/bin/env python3
-"""PXCS 1.3 命令行入口。
+"""PXCS 命令行入口。
 
 PXCS 面向“一批相似图片”的归档：图片在集合内部做跨图差分，
 非图片文件按普通文件打包；提取时按原始格式恢复，可选择 JPEG/WebP 质量。
@@ -20,7 +20,7 @@ from typing import Callable, Optional
 from pxc_core.errors import PxcError
 from pxc_core.i18n import configure as configure_i18n
 from pxc_core.i18n import t
-from pxc_core.utils import human_size, safe_label
+from pxc_core.utils import human_size
 
 from pxcs_core.archive import (
     CreateOptions,
@@ -576,24 +576,15 @@ def _run_with_password(
 
 # ---------------------------------------------------------------- 普通模式
 
-def _normal_archive_name(folder: Path, name_parts: int) -> str:
-    """按最后 N 个目录名生成归档名：.../summer/main/2021 -> summer_main_2021.pxcs"""
-    parts: list[str] = []
-    for part in folder.resolve().parts:
-        if len(part) == 3 and part[1:] == ":\\":
-            continue  # Windows 盘符 C:\
-        if part in ("\\", "/"):
-            continue
-        parts.append(part)
-    selected = parts[-max(1, name_parts):] or ["archive"]
-    labels = [safe_label(part, "part") for part in selected]
-    return "_".join(labels) + ".pxcs"
+def _normal_archive_name(folder: Path) -> str:
+    """保留输入目录的完整名称，包括方括号、空格和名称中的点。"""
+    return (folder.resolve().name or "archive") + ".pxcs"
 
 
 def _run_normal_create(folder: Path, settings: dict) -> int:
-    """普通模式：pxcs.exe <一个文件夹>，输出到当前目录。"""
-    name_parts = int(settings["normal_mode"]["name_parts"])
-    output = Path.cwd() / _normal_archive_name(folder, name_parts)
+    """普通模式：在输入目录的同级生成同名归档，与启动位置无关。"""
+    folder = folder.resolve()
+    output = folder.parent / _normal_archive_name(folder)
     create_cfg = settings.get("create", {})
     volume_size = (
         int(create_cfg.get("volume_size", DEFAULT_VOLUME_SIZE))

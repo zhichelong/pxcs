@@ -203,9 +203,48 @@ class CreateOutputTests(unittest.TestCase):
         finally:
             os.chdir(previous)
         self.assertEqual(code, 0, buffer.getvalue())
-        produced = list(work.glob("*.pxcs"))
-        self.assertEqual(len(produced), 1, f"普通模式应产出 1 个归档: {produced}")
+        self.assertTrue(self.src.with_name(self.src.name + ".pxcs").is_file())
+        self.assertEqual(list(work.glob("*.pxcs")), [], "不应输出到启动目录")
         self.assertIn("[GROUP", buffer.getvalue())
+
+    def test_normal_mode_preserves_brackets_and_trailing_separator(self) -> None:
+        import pxcs
+
+        source = self.tmp / "Downloads" / "firefox" / "[作者]ご依頼絵 差分まとめ"
+        source.mkdir(parents=True)
+        _write_jpeg(source / "one.jpg", (16, 16), 10)
+        work = self.tmp / "unrelated-cwd"
+        work.mkdir()
+        previous = Path.cwd()
+        try:
+            os.chdir(work)
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = pxcs.main([str(source) + os.sep])
+        finally:
+            os.chdir(previous)
+        self.assertEqual(code, 0)
+        expected = source.parent / "[作者]ご依頼絵 差分まとめ.pxcs"
+        self.assertTrue(expected.is_file())
+        self.assertEqual(list(work.iterdir()), [])
+
+    def test_normal_mode_relative_path_preserves_folder_suffix(self) -> None:
+        import pxcs
+
+        source = self.tmp / "Downloads" / "set.v2"
+        source.mkdir(parents=True)
+        _write_jpeg(source / "one.jpg", (16, 16), 10)
+        work = self.tmp / "unrelated-cwd"
+        work.mkdir()
+        previous = Path.cwd()
+        try:
+            os.chdir(work)
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = pxcs.main([os.path.relpath(source, work)])
+        finally:
+            os.chdir(previous)
+        self.assertEqual(code, 0)
+        self.assertTrue((source.parent / "set.v2.pxcs").is_file())
+        self.assertEqual(list(work.iterdir()), [])
 
 
 if __name__ == "__main__":

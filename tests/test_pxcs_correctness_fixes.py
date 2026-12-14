@@ -26,7 +26,8 @@ from pxc_core.config import (
     DATA_FORMAT_VERSION, DATA_HEADER_STRUCT, FLAG_PAYLOAD_ZLIB,
     TILE_HEADER_STRUCT,
 )
-from pxcs_core import grouped_create
+from pxcs_core.creation import grouped as grouped_create
+from pxcs_core.creation import commit as group_commit
 from pxcs_core.archive import (
     CreateOptions,
     PxcsFormatError,
@@ -81,7 +82,7 @@ class RefConsistencyTest(unittest.TestCase):
         _save_jpeg(src / "1_a.jpg", a)
         _save_jpeg(src / "2_b.jpg", _variant(a, 1, 6))
 
-        real = grouped_create._write_result
+        real = group_commit._write_result
         fired = {"done": False}
 
         def flaky(writer, entries, result, raw_hash_index, **kwargs):
@@ -91,7 +92,7 @@ class RefConsistencyTest(unittest.TestCase):
             return real(writer, entries, result, raw_hash_index, **kwargs)
 
         out = self.root / "a.pxcs"
-        with mock.patch.object(grouped_create, "_write_result", side_effect=flaky):
+        with mock.patch.object(group_commit, "_write_result", side_effect=flaky):
             create_archive(
                 out, [str(src)],
                 CreateOptions(quiet=True, progress=False, threads=2,

@@ -29,8 +29,8 @@ import numpy as np
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from pxc_core.codec import encode_tiles
-from pxc_core.container import build_pxc
+from pxc_core.codec import decode_image_data, encode_tiles
+from pxc_core.container import build_pxc, parse_pxc_bytes
 from pxc_core.image_io import ImageData, canonical_pixel_hash
 from pxc_core.config import TILE_MODE_NAMES, PALETTE_PLAIN, PALETTE_RLE
 
@@ -416,6 +416,9 @@ def _check_vectors() -> int:
         print(f"缺少 {manifest_path}，请先运行 python -m tools.gen_golden")
         return 1
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    same_zlib = manifest.get("zlib_version") == zlib.ZLIB_RUNTIME_VERSION
+    if not same_zlib:
+        print(f"zlib {manifest.get('zlib_version')} -> {zlib.ZLIB_RUNTIME_VERSION}: checking decoded semantics")
     failures = 0
     for case in _build_cases():
         payload = _encode(case)
@@ -428,13 +431,22 @@ def _check_vectors() -> int:
             continue
         digest = _sha256(payload)
         if digest != entry["expected_sha256"]:
+            if not same_zlib:
+                expected = (GOLDEN_DIR / entry["expected"]).read_bytes()
+                left = decode_image_data(parse_pxc_bytes(expected))
+                right = decode_image_data(parse_pxc_bytes(payload))
+                fields = ("mode", "width", "height", "pixel_hash", "palette", "transparency",
+                          "constant_alpha", "icc_profile", "exif", "xmp", "dpi", "gamma", "comment")
+                if all(getattr(left, name) == getattr(right, name) for name in fields):
+                    continue
             print(
                 f"[DIFF] {case['name']}: 期望 {entry['expected_size']} 字节 "
                 f"{entry['expected_sha256'][:16]}，实际 {len(payload)} 字节 {digest[:16]}"
             )
             failures += 1
     if failures == 0:
-        print(f"OK: {len(manifest['cases'])} 个向量与当前实现一致")
+        mode = "字节" if same_zlib else "像素及元数据"
+        print(f"OK: {len(manifest['cases'])} 个向量与当前实现{mode}一致")
     return failures
 
 

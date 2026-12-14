@@ -124,6 +124,11 @@ install shown above; a non-editable wheel install does not carry them.
 
 ## Commands
 
+Passing a directory directly, such as `pxcs "C:\pictures\[artwork] variants"`, creates
+`C:\pictures\[artwork] variants.pxcs` beside that directory, regardless of the working
+directory. The full directory name is preserved. The legacy `normal_mode.name_parts`
+setting no longer affects naming.
+
 | Command | Purpose |
 |---|---|
 | `create -i DIR [DIR...] -o OUT.pxcs` | build an archive |
@@ -138,7 +143,7 @@ Useful `create` flags:
 |---|---|
 | `--threads N` | worker threads (default: all cores) |
 | `--parallel-groups N` | groups in flight (default: auto) |
-| `--memory-limit 4G` | hard memory budget (default: 60% of RAM) |
+| `--memory-limit 4G` | creation task memory budget (default: 60% of available RAM; not a hard RSS limit) |
 | `--fast` | prefer speed: use zlib for lossless residuals |
 | `--no-cluster` | disable thumbnail-based group splitting |
 | `--no-jxl` | disable JPEG XL repacking (writes format 1.2 archives) |
@@ -199,3 +204,5 @@ readers must keep opening everything that has ever been written.
 
 MIT — see [LICENSE](LICENSE). Third-party components and their licenses are listed in
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+Module responsibilities and refactoring checks: [maintenance notes (Chinese)](docs/MAINTENANCE.zh-CN.md).

@@ -70,8 +70,8 @@ PXCS 先解码成像素，找到参考图，只存变化的部分。
 - **读取加固**：有界 zlib 解压、引用链深度校验、KDF 参数读侧上限
   （高开销参数需 `--allow-expensive-kdf`）。见 [SECURITY.zh-CN.md](SECURITY.zh-CN.md)。
 - **大文件流式**：≥64 MiB 的非图片文件按块读写，抽样判断是否值得压缩，不整块读入。
-- **并行 create / verify / extract**，带内存预算护栏：预算不够就排队，不会 OOM；
-  摘要会打印真实峰值 RSS。
+- **并行 create / verify / extract**；创建阶段按工作集预算控制并发，摘要会打印真实
+  峰值 RSS。预算不等于进程 RSS 硬上限，详见维护说明。
 - **中英双语界面**：`--language chinese_simp|english`。
 
 ## 快速开始
@@ -110,6 +110,10 @@ python pxcs.py extract C:\pxcs-demo\demo.pxcs -o C:\pxcs-restored
 
 ## 命令
 
+直接运行 `pxcs "C:\pictures\[作品]差分"` 时，会在输入目录的同级生成
+`C:\pictures\[作品]差分.pxcs`，不受当前工作目录影响。名称保留方括号、空格及点；
+旧配置中的 `normal_mode.name_parts` 不再参与命名。
+
 | 命令 | 作用 |
 |---|---|
 | `create -i DIR [DIR...] -o OUT.pxcs` | 创建归档 |
@@ -124,7 +128,7 @@ python pxcs.py extract C:\pxcs-demo\demo.pxcs -o C:\pxcs-restored
 |---|---|
 | `--threads N` | worker 线程数（默认用满所有核） |
 | `--parallel-groups N` | 同时在跑的组数（默认自动） |
-| `--memory-limit 4G` | 内存硬上限（默认物理内存的 60%） |
+| `--memory-limit 4G` | 创建任务的内存预算（默认可用物理内存的 60%） |
 | `--fast` | 速度优先：无损残差改用 zlib |
 | `--no-cluster` | 关闭按缩略图的组内切分 |
 | `--no-jxl` | 关闭 JPEG XL 重打包（写出 1.2 格式，旧程序可读） |
@@ -177,3 +181,5 @@ Beta。格式已经稳定到可以存真实档案（作者自己的图集就在�
 ## 许可
 
 MIT，见 [LICENSE](LICENSE)。第三方组件及其许可证见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+维护模块划分与验证约定见 [维护说明](docs/MAINTENANCE.zh-CN.md)。

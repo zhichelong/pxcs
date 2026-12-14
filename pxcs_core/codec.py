@@ -246,6 +246,14 @@ def encode_residual(
     return encode_keyframe(residual, tile_size, threads=threads)
 
 
+def _lossless_preview(current: ImageData) -> ImageData:
+    if current.pixel_hash:
+        return current
+    return replace(current, pixel_hash=canonical_pixel_hash(
+        current.mode, current.width, current.height, current.data
+    ))
+
+
 def encode_residual_with_preview(
     ref: ImageData,
     current: ImageData,
@@ -269,6 +277,10 @@ def encode_residual_with_preview(
         residual = center_residual(residual)
     payload = encode_keyframe(residual, tile_size, threads=threads)
 
+    if quant <= 0:
+        # Modular lossless residuals reconstruct exactly the current pixels.
+        # Keep their existing validated hash and avoid a full-frame allocation.
+        return payload, _lossless_preview(current)
     approx_data = apply_residual(ref, residual, centered)
     approx = replace(
         current,
@@ -323,6 +335,8 @@ def encode_zlib_residual(
     payload = zlib.compress(
         memoryview(residual.data), max(1, min(9, int(level)))
     )
+    if quant <= 0:
+        return payload, _lossless_preview(current)
     approx_data = apply_residual(ref, residual, centered)
     approx = replace(
         current,
@@ -483,3 +497,29 @@ def thumbnail_score(a: np.ndarray, b: np.ndarray) -> tuple[float, float]:
 
 def set_zlib_level(level: int) -> None:
     pxc_codec.ZLIB_LEVEL = max(1, min(9, int(level)))
+
+
+def _expand_ref_to_mode(
+    ref: ImageData, mode: str, constant_alpha: Optional[int]
+) -> ImageData:
+    """把 RGB 参考图补成 RGBA，供跨 mode 的无损差分使用。
+
+    只有“当前条目是 RGBA、参考图是 RGB、且当前 alpha 是常数”时才安全：
+    alpha 平面由常数补出，像素哈希与解码端一致。其它组合原样返回，
+    让下游的 shape/mode 校验照常报错。
+    """
+    if ref.mode == mode:
+        return ref
+    if mode == "RGBA" and ref.mode == "RGB" and constant_alpha is not None:
+        alpha = np.full(
+            (ref.height, ref.width, 1), int(constant_alpha), dtype=ref.data.dtype
+        )
+        data = np.ascontiguousarray(np.concatenate([ref.data, alpha], axis=2))
+        return replace(
+            ref,
+            mode="RGBA",
+            data=data,
+            constant_alpha=int(constant_alpha),
+            pixel_hash=canonical_pixel_hash("RGBA", ref.width, ref.height, data),
+        )
+    return ref

@@ -1,7 +1,25 @@
 # Changelog
 
-Format minors 0-4 are all readable. This file records feature-level changes; the byte
+Format minors 0-6 are all readable. This file records feature-level changes; the byte
 layout of each minor is specified in [docs/FORMAT.md](docs/FORMAT.md).
+
+## 1.7.0 (2026-12-14)
+
+- Direct-directory mode now writes a same-named `.pxcs` beside the input directory,
+  preserving its full name instead of combining ancestor names in the working directory.
+
+- Split archive operations and creation planning, encoding, commits, and scheduling
+  into focused modules while retaining the archive API and existing format.
+- Release obsolete reconstruction pixels and bound pending payload memory, spilling
+  excess payloads to temporary storage with cleanup on exit.
+- Avoid disabled cross-key thumbnail work, pixel-hash byte copies, redundant
+  lossless previews, and reference-distance calculations for ineligible successors.
+- Preserve sample paths, enforce sample limits, and weight size estimates by source
+  bytes including container overhead.
+- Reuse serial readers and encryption key derivations; avoid redundant metadata
+  scans and repeated reads when verifying RAW/JXL entries without pixel hashes.
+- Align golden checks with the documented zlib policy: exact bytes for matching
+  versions, decoded pixels and metadata for different versions.
 
 ## 1.6.0
 

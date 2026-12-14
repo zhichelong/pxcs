@@ -57,7 +57,6 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "kdf_lanes": 4,
     },
     "normal_mode": {
-        "name_parts": 3,
         "pause_on_finish": True,
         "show_groups": True,
     },
@@ -169,10 +168,8 @@ def load_settings() -> dict[str, Any]:
         except (TypeError, ValueError):
             crypto[key] = default
     normal = data.setdefault("normal_mode", {})
-    try:
-        normal["name_parts"] = max(1, min(20, int(normal.get("name_parts", 3))))
-    except (TypeError, ValueError):
-        normal["name_parts"] = 3
+    # 旧配置允许拼接末尾 N 层目录；普通模式现在固定使用输入目录自身的名称。
+    normal.pop("name_parts", None)
     normal["pause_on_finish"] = bool(normal.get("pause_on_finish", True))
     normal["show_groups"] = bool(normal.get("show_groups", True))
     return data

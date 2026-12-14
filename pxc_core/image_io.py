@@ -201,7 +201,7 @@ def canonical_pixel_hash(mode: str, width: int, height: int, data: np.ndarray) -
     h.update(b"PXC-PIXELS\x00")
     h.update(mode.encode("utf-8"))
     h.update(struct.pack("<II", width, height))
-    h.update(np.ascontiguousarray(data).tobytes())
+    h.update(memoryview(np.ascontiguousarray(data)).cast("B"))
     return h.digest()
 
 

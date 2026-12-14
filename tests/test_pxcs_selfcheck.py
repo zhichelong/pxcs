@@ -17,7 +17,7 @@ from unittest import mock
 
 from PIL import Image
 
-from pxcs_core import grouped_create
+from pxcs_core.creation import entry as grouped_create
 from pxcs_core.archive import CreateOptions, create_archive
 from pxcs_core.grouped_create import _self_check_archive
 from pxcs_core.archive import PxcsFormatError

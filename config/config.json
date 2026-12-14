@@ -7,7 +7,6 @@
     "refresh_seconds": 0.2
   },
   "normal_mode": {
-    "name_parts": 3,
     "pause_on_finish": true,
     "show_groups": true
   },
