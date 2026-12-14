@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import io
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -16,6 +17,7 @@ from PIL import Image
 
 from pxcs_core.archive import _planned_target, extract_archive
 from pxcs_core.container import PxcsFormatError
+from pxcs_core.paths import PxcsPathError
 from tests.test_pxcs_zlib_bounds import _build_archive
 from tests.test_pxcs_ref_chain import _file_entry, _image_entry
 
@@ -105,6 +107,41 @@ class ExtractConflictTest(unittest.TestCase):
         )
         target = _planned_target(entry, self.root, lossless=True)
         self.assertEqual(target.suffix, ".png")
+
+    @unittest.skipUnless(os.name == "nt", "Windows junction aliases")
+    def test_junction_output_root_uses_the_same_canonical_path_as_targets(self) -> None:
+        import _winapi
+
+        real = self.root / "canonical"
+        real.mkdir()
+        alias = self.root / "alias"
+        _winapi.CreateJunction(str(real), str(alias))
+        try:
+            stats = extract_archive(self._archive(), alias / "out", quiet=True)
+            self.assertEqual(stats.extracted, 2)
+            self.assertTrue((real / "out/same.jpg").is_file())
+            self.assertTrue((real / "out/same.png").is_file())
+        finally:
+            os.rmdir(alias)
+
+    @unittest.skipUnless(os.name == "nt", "Windows junction aliases")
+    def test_junction_below_output_root_cannot_escape(self) -> None:
+        import _winapi
+
+        outside = self.root / "outside"
+        outside.mkdir()
+        output = self.root / "output"
+        output.mkdir()
+        alias = output / "escape"
+        _winapi.CreateJunction(str(outside), str(alias))
+        archive = self.root / "junction.pxcs"
+        _build_archive(archive, [_file_entry(0, "escape/data.txt", "store", 4)], [b"data"])
+        try:
+            with self.assertRaises((PxcsFormatError, PxcsPathError)):
+                extract_archive(archive, output, quiet=True)
+            self.assertEqual(list(outside.iterdir()), [])
+        finally:
+            os.rmdir(alias)
 
 
 if __name__ == "__main__":

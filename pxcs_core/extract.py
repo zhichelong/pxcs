@@ -254,7 +254,10 @@ def plan_extraction(
         raise PxcsFormatError(
             t("extract.on_conflict_invalid", value=str(on_conflict))
         )
-    output_key = os.path.normcase(os.path.abspath(str(output_dir)))
+    # safe_join resolves every target. Resolve the root too, otherwise Windows
+    # 8.3 aliases and junctions look like an escape despite sharing a directory.
+    output_dir = output_dir.resolve()
+    output_key = os.path.normcase(str(output_dir))
     used: dict[str, ArchiveEntry] = {}
     targets: dict[int, Path] = {}
     skipped: list[ArchiveEntry] = []

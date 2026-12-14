@@ -7,6 +7,8 @@ layout of each minor is specified in [docs/FORMAT.md](docs/FORMAT.md).
 
 - Direct-directory mode now writes a same-named `.pxcs` beside the input directory,
   preserving its full name instead of combining ancestor names in the working directory.
+- Canonicalize extraction roots consistently with targets, accepting Windows short-name
+  and junction aliases while still rejecting junctions that escape the output directory.
 
 - Split archive operations and creation planning, encoding, commits, and scheduling
   into focused modules while retaining the archive API and existing format.

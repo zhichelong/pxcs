@@ -61,7 +61,7 @@ class EstimateTest(unittest.TestCase):
         result = subprocess.run(
             [sys.executable, "-X", "utf8", str(REPO / "pxcs.py"), "create",
              "-i", str(self.src), "-o", str(out), "--dry-run", "--threads", "1"],
-            capture_output=True, text=True, cwd=str(REPO), timeout=300,
+            capture_output=True, text=True, encoding="utf-8", cwd=str(REPO), timeout=300,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("DRY-RUN", result.stdout)
