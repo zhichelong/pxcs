@@ -16,6 +16,7 @@ from ..format import (
     CODEC_PXC_RESIDUAL,
     CODEC_WEBP_LOSSLESS,
     CODEC_RAW,
+    CODEC_JXL_LOSSLESS,
     CODEC_JPEGXL,
     CODEC_STORE,
     CODEC_ZLIB_RESIDUAL,
@@ -190,6 +191,39 @@ def _encode_key_impl(
         return _encode_key_body(item, opts, need_image)
 
 
+_JPEG_FORMATS = {"JPEG", "JPG"}
+_WEBP_MAX_DIMENSION = 16383
+
+
+def _pixel_keyframe(
+    image: ImageData, opts: CreateOptions, source_size: int, *, threads: int = 1,
+) -> tuple[Optional[bytes], str]:
+    source_format = image.source_format.upper()
+    jpeg_exact = opts.jpeg_pixel_lossless and source_format in _JPEG_FORMATS
+    webp_candidate = (
+        opts.keyframe_codec in {"auto", "webp"} and image.mode in {"RGB", "RGBA"}
+        and (source_format in _LOSSLESS_FORMATS or jpeg_exact)
+    )
+    if (
+        webp_candidate and not image.transparency
+        and max(image.width, image.height) <= _WEBP_MAX_DIMENSION
+    ):
+        try:
+            return encode_webp_lossless(image, method=opts.webp_method), CODEC_WEBP_LOSSLESS
+        except (PxcError, ValueError, OSError):
+            # PNG falls through to JXL. Other formats retain their original-byte path.
+            pass
+        except MemoryError:
+            # After an allocation failure, avoid running another large encoder.
+            return None, CODEC_RAW
+    if source_format == "PNG" and (webp_candidate or opts.keyframe_codec == "jxl"):
+        blob = jxl.pack_pixels(image.data, limit=source_size) if opts.jpegxl else None
+        return (blob, CODEC_JXL_LOSSLESS) if blob is not None else (None, CODEC_RAW)
+    if webp_candidate:
+        return None, CODEC_RAW
+    return encode_keyframe(image, opts.tile_size, threads=threads), CODEC_PXC
+
+
 def _encode_key_body(
     item: WorkItem,
     opts: CreateOptions,
@@ -214,6 +248,7 @@ def _encode_key_body(
     )
     will_passthrough = opts.algorithm == "passthrough" or (
         opts.algorithm == "auto" and probed_format in _RAW_IMAGE_FORMATS
+        and not (opts.jpeg_pixel_lossless and probed_format in _JPEG_FORMATS)
     )
     if (
         will_passthrough
@@ -245,7 +280,7 @@ def _encode_key_body(
         opts.algorithm == "passthrough"
         or (opts.algorithm == "auto" and src_format in _RAW_IMAGE_FORMATS)
     )
-    if prefer_raw:
+    if prefer_raw and not (opts.jpeg_pixel_lossless and src_format in _JPEG_FORMATS):
         raw = src_path.read_bytes()
         return _raw_result(
             item,
@@ -257,16 +292,7 @@ def _encode_key_body(
         )
 
     try:
-        if (
-            opts.keyframe_codec in {"auto", "webp"}
-            and image.mode in {"RGB", "RGBA"}
-            and src_format in _LOSSLESS_FORMATS
-        ):
-            payload = encode_webp_lossless(image, method=opts.webp_method)
-            codec = CODEC_WEBP_LOSSLESS
-        else:
-            payload = encode_keyframe(image, opts.tile_size, threads=1)
-            codec = CODEC_PXC
+        payload, codec = _pixel_keyframe(image, opts, src_size)
     except (PxcError, ValueError, OSError) as exc:
         raw = src_path.read_bytes()
         return _raw_result(
@@ -278,17 +304,17 @@ def _encode_key_body(
             keep_image=True,
         )
 
-    # 像素编码比源文件大时回退原始字节；它仍然可以充当 key。
-    if opts.algorithm == "auto" and src_size > 0 and len(payload) >= src_size * 1.02:
-        raw = src_path.read_bytes()
-        return _raw_result(
-            item,
-            codec=CODEC_RAW,
-            payload=raw,
-            reason="key_pixel_larger",
-            image=image,
-            keep_image=True,
+    jpeg_exact = opts.jpeg_pixel_lossless and src_format in _JPEG_FORMATS
+    if jpeg_exact or payload is None or (
+        opts.algorithm == "auto" and src_size > 0 and len(payload) >= src_size * 1.02
+    ):
+        raw = _raw_result(
+            item, codec=CODEC_RAW, payload=src_path.read_bytes(),
+            reason="key_original_candidate" if jpeg_exact else "key_pixel_fallback",
+            image=image, keep_image=True,
         )
+        if payload is None or len(raw.payload) <= len(payload) or not jpeg_exact:
+            return raw
 
     return _Result(
         item=item,
@@ -296,6 +322,7 @@ def _encode_key_body(
         codec=codec,
         kind="image",
         reason="key",
+        meta=encode_image_meta(image) if codec == CODEC_JXL_LOSSLESS else None,
         approx_hash=image.pixel_hash.hex(),
         source_sha=_image_sha(image),
         image_format=src_format,
@@ -419,7 +446,9 @@ def _encode_delta_body(
         if is_lossy_image and image.data.dtype == np.dtype(np.uint8)
         else 0
     )
-    if opts.quant_list:
+    if opts.jpeg_pixel_lossless and src_format in _JPEG_FORMATS:
+        quant_values = [0]
+    elif opts.quant_list:
         # 显式档位只对有损 8-bit 源生效；无损源永远只有 q=0。
         quant_values = (
             [int(q) for q in opts.quant_list]
@@ -438,8 +467,10 @@ def _encode_delta_body(
     best_codec = CODEC_PXC_RESIDUAL
     for quant in quant_values:
         try:
-            use_zlib = opts.residual_codec == "zlib" or (
-                opts.residual_codec != "pxc" and quant > 0
+            use_zlib = image.data.dtype == np.dtype(np.uint8) and (
+                opts.residual_codec == "zlib" or (
+                    opts.residual_codec != "pxc" and quant > 0
+                )
             )
             if use_zlib:
                 # q>0 的残差大部分是 128，zlib 比 PXC tile 快一个数量级，
@@ -475,18 +506,18 @@ def _encode_delta_body(
         if not opts.quant_list and (src_size <= 0 or len(payload) < src_size * 0.98):
             break
 
-    if (
-        best_payload is None
-        or (src_size > 0 and len(best_payload) >= src_size * 0.98)
-    ):
-        return _raw_result(
+    jpeg_exact = opts.jpeg_pixel_lossless and src_format in _JPEG_FORMATS
+    if jpeg_exact or best_payload is None or (src_size > 0 and len(best_payload) >= src_size * 0.98):
+        raw = _raw_result(
             item,
             codec=CODEC_RAW,
             payload=src_path.read_bytes(),
-            reason="residual_larger_than_source",
+            reason="residual_original_candidate" if jpeg_exact else "residual_larger_than_source",
             image=image,
             keep_image=keep_image,
         )
+        if best_payload is None or len(raw.payload) <= len(best_payload) or not jpeg_exact:
+            return raw
 
     max_error = 0
     psnr = 0.0

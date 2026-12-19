@@ -1,94 +1,83 @@
-"""Archive verification levels and worker dispatch."""
+"""Verify archive structure, payloads, reconstructed pixels and source bytes."""
 from __future__ import annotations
 
 import concurrent.futures as cf
+from dataclasses import asdict
+import json
 from pathlib import Path
 from typing import Optional
+
 from pxc_core.errors import PxcError
 from pxc_core.i18n import t
-from pxc_core.utils import sha256_bytes
 from .container import ArchiveEntry, ArchiveReader, PxcsFormatError
-from .format import CODEC_RAW, CODEC_JPEGXL
-
-from .models import VerifyStats
-from .restore import _ImageResolver, _original_bytes, _raw_payload_for_image
+from .format import CODEC_RAW, CODEC_JPEGXL, CODEC_STORE, CODEC_ZLIB
+from .limits import peak_rss_bytes, resolve_threads
+from .models import EntryVerification, VerifyStats
+from .restore import _ImageResolver, _physical_entry, _original_bytes
 
 
 VERIFY_LEVELS = ("metadata", "quick", "full", "source")
 _VERIFY_PARALLEL_MIN = 64
+_CHECK_ERRORS = (PxcError, OSError, ValueError, MemoryError)
 
 
 def _verify_entry(
-    reader: ArchiveReader,
-    resolver: "_ImageResolver",
-    entry: ArchiveEntry,
-    level: str,
-) -> None:
-    """按等级校验单个条目；失败时抛异常，由调用方记账。
-
-    - metadata：只依赖加载时的结构校验，不读 payload；
-    - quick：读 payload 校验 CRC/SHA，**不做任何图片重建**；
-    - full：完整解码 + 像素哈希（默认）；
-    - source：full 加上"源文件字节可还原"的校验（raw/jpegxl/store/zlib）。
-    """
+    reader: ArchiveReader, resolver: _ImageResolver, entry: ArchiveEntry, level: str,
+) -> EntryVerification:
+    result = EntryVerification(entry.path)
     if level == "metadata":
-        return
-    if level == "quick":
-        # 旧实现里 quick 对残差条目仍会 resolver.get() 整链重建，
-        # 与 help 文案"不做完整图片解码"矛盾，这里彻底切断。
-        reader.read_entry_data(entry)
-        return
-    if entry.kind == "image":
-        if entry.codec in {CODEC_RAW, CODEC_JPEGXL} and not entry.pixel_sha256:
-            # Read, authenticate, and (for JXL) restore source bytes once.
-            payload = _raw_payload_for_image(reader, entry)
-            if len(payload) != entry.size:
-                raise PxcsFormatError(t("archive.raw_image_length", path=entry.path))
-            if entry.source_sha256 and sha256_bytes(payload).hex() != entry.source_sha256:
-                raise PxcsFormatError(t("verify.raw_sha_mismatch"))
-            return
-        if not entry.pixel_sha256:
-            # 没有像素哈希（例如 raw 直通且创建时跳过了解码）：
-            # 只验 payload 完整性。payload 就是源文件字节，字节级
-            # SHA-256 已完整覆盖等价性，再解码一遍没有额外信息。
-            reader.read_entry_data(entry)
-        else:
-            image = resolver.get(entry.id)
-            if entry.pixel_sha256 and image.pixel_hash.hex() != entry.pixel_sha256:
+        return result
+
+    deep = level in {"full", "source"}
+    check_pixels = deep and entry.kind == "image" and bool(entry.pixel_sha256)
+    if deep and entry.kind == "image":
+        result.pixels = "blocked" if check_pixels else "unavailable"
+    if level == "source":
+        result.original = "unavailable"
+    try:
+        physical = _physical_entry(reader, entry)
+        check_original = (
+            deep and (level == "source" or not check_pixels)
+            and physical.codec in {CODEC_RAW, CODEC_JPEGXL, CODEC_STORE, CODEC_ZLIB}
+        )
+        if check_original:
+            result.original = "blocked" if entry.source_sha256 else "unavailable"
+        payload = reader.read_entry_data(physical)
+        result.payload = "passed"
+    except _CHECK_ERRORS as exc:
+        result.payload = "failed"
+        result.error = str(exc)
+        return result
+
+    errors = []
+    if check_pixels:
+        try:
+            image = resolver.get(entry.id, payload=payload if entry is physical else None)
+            if image.pixel_hash.hex() != entry.pixel_sha256:
                 raise PxcsFormatError(t("verify.pixel_hash_mismatch"))
-        if entry.codec in {CODEC_RAW, CODEC_JPEGXL}:
-            payload = _raw_payload_for_image(reader, entry)
-            if entry.source_sha256 and (
-                sha256_bytes(payload).hex() != entry.source_sha256
-            ):
-                raise PxcsFormatError(t("verify.raw_sha_mismatch"))
-    else:
-        _original_bytes(reader, entry)
+            result.pixels = "passed"
+        except _CHECK_ERRORS as exc:
+            result.pixels = "failed"
+            errors.append(str(exc))
+
+    # Full level checks the strongest available reconstruction. Source level also
+    # checks original bytes for entries that already received a pixel check.
+    if check_original:
+        try:
+            _original_bytes(reader, entry, source=physical, payload=payload)
+            result.original = "passed" if entry.source_sha256 else "unavailable"
+        except _CHECK_ERRORS as exc:
+            result.original = "failed"
+            errors.append(str(exc))
+    result.error = "; ".join(errors)
+    return result
 
 
 def _verify_range(
-    archive: Path,
-    password: Optional[str],
-    level: str,
-    start: int,
-    stop: int,
-) -> tuple[int, list[str]]:
-    """校验 [start, stop) 区间的条目，返回 (通过数, 错误列表)。
-
-    每个 worker 开自己的 reader：ArchiveReader 持有文件句柄，共享会互相抢
-    读写位置。索引会被重复解析一遍，相对于解码成本可以忽略。
-    """
-    checked = 0
-    errors: list[str] = []
-    with ArchiveReader(archive, password=password) as reader:
-        resolver = _ImageResolver(reader)
-        for entry in reader.entries[start:stop]:
-            try:
-                _verify_entry(reader, resolver, entry, level)
-                checked += 1
-            except (PxcError, OSError, ValueError) as exc:
-                errors.append(f"{entry.path}: {exc}")
-    return checked, errors
+    reader: ArchiveReader, level: str, start: int, stop: int,
+) -> list[EntryVerification]:
+    resolver = _ImageResolver(reader)
+    return [_verify_entry(reader, resolver, entry, level) for entry in reader.entries[start:stop]]
 
 
 def verify_archive(
@@ -98,9 +87,8 @@ def verify_archive(
     level: Optional[str] = None,
     password: Optional[str] = None,
     threads: int = 0,
+    as_json: bool = False,
 ) -> VerifyStats:
-    from .limits import resolve_threads
-
     if level is None:
         level = "quick" if quick else "full"
     if level not in VERIFY_LEVELS:
@@ -110,54 +98,45 @@ def verify_archive(
     stats = VerifyStats()
     with ArchiveReader(archive, password=password) as reader:
         total = len(reader.entries)
-        encrypted = reader.is_encrypted
-        lossy = sum(1 for e in reader.entries if e.lossy)
-
-        if level == "metadata":
-            stats.checked = total
-        elif workers > 1 and total >= _VERIFY_PARALLEL_MIN and not encrypted:
+        stats.structure_verified = True
+        stats.archive_lossy = sum(1 for entry in reader.entries if entry.lossy)
+        if level != "metadata" and workers > 1 and total >= _VERIFY_PARALLEL_MIN and not reader.is_encrypted:
             chunk = (total + workers - 1) // workers
-            ranges = [
-                (start, min(total, start + chunk))
-                for start in range(0, total, chunk)
-            ]
-            with cf.ThreadPoolExecutor(max_workers=len(ranges)) as pool:
-                results = list(
-                    pool.map(
-                        lambda rng: _verify_range(
-                            archive, password, level, rng[0], rng[1]
-                        ),
-                        ranges,
-                    )
+            starts = range(0, total, chunk)
+            with cf.ThreadPoolExecutor(max_workers=len(starts)) as pool:
+                batches = pool.map(
+                    lambda start: _verify_range(reader, level, start, min(total, start + chunk)),
+                    starts,
                 )
-            for checked, errors in results:
-                stats.checked += checked
-                stats.failed += len(errors)
-                stats.errors.extend(errors)
+                stats.entries = [entry for batch in batches for entry in batch]
         else:
-            resolver = _ImageResolver(reader)
-            for entry in reader.entries:
-                try:
-                    _verify_entry(reader, resolver, entry, level)
-                    stats.checked += 1
-                except (PxcError, OSError, ValueError) as exc:
-                    stats.failed += 1
-                    stats.errors.append(f"{entry.path}: {exc}")
+            stats.entries = _verify_range(reader, level, 0, total)
+
+    for check in ("payload", "pixels", "original"):
+        counts = dict.fromkeys(("passed", "failed", "unavailable", "blocked", "not_requested"), 0)
+        for entry in stats.entries:
+            counts[getattr(entry, check)] += 1
+        stats.coverage[check] = counts
+    stats.errors = [f"{entry.path}: {entry.error}" for entry in stats.entries if entry.error]
+    stats.failed = len(stats.errors)
+    stats.checked = total - stats.failed
+    stats.peak_rss_bytes = peak_rss_bytes()
+    if as_json:
+        print(json.dumps({"level": level, **asdict(stats)}, ensure_ascii=False))
+        return stats
 
     for message in stats.errors:
         print(f"[FAIL] {message}")
-    extra = t("verify.lossy_note", count=lossy) if lossy else ""
+    extra = t("verify.lossy_note", count=stats.archive_lossy) if stats.archive_lossy else ""
     extra += t("verify.level_suffix", level=level)
-    print(
-        t(
-            "verify.summary",
-            checked=stats.checked,
-            total=total,
-            failed=stats.failed,
-            extra=extra,
-        )
-    )
-    from .limits import peak_rss_bytes
-
-    stats.peak_rss_bytes = peak_rss_bytes()
+    print(t("verify.summary", checked=stats.checked, total=total, failed=stats.failed, extra=extra))
+    for check, counts in stats.coverage.items():
+        if counts["not_requested"] != total:
+            print(t(
+                "verify.coverage", check=t(f"verify.check_{check}"), passed=counts["passed"],
+                failed=counts["failed"], unavailable=counts["unavailable"],
+                blocked=counts["blocked"], not_requested=counts["not_requested"],
+            ))
+    if level == "source" and stats.coverage["original"]["unavailable"]:
+        print(t("verify.source_incomplete"))
     return stats

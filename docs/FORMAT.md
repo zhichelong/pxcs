@@ -2,12 +2,17 @@
 
 This document describes the binary layout, version history, and compatibility rules of PXCS. All integers are little-endian.
 
-- Current implementation: 1.6 (supports up to minor=6)
+- Current implementation: 1.7 (supports up to minor=7)
+- Archives using `jxl_lossless` require minor=7.
 - Unencrypted archives are written with minor=2 (identical to 1.2)
 - Archives containing jpegxl entries are written with minor=4 (older programs report an unknown codec)
 - Archives containing cross-mode references (RGB key -> constant-alpha RGBA delta) are written with minor=5 (readers <=1.5 reject them)
 - zlib residual entries keep ICC/EXIF/XMP metadata in the index `entry.meta`; archives using it are written with minor=6 (older readers would silently drop it, so they reject the archive).
 - Encrypted archives are written with minor=3
+
+### Pixel-lossless JPEG XL PNG keyframes (1.7)
+
+`jxl_lossless` stores a JPEG XL pixel bitstream for 8-bit RGB/RGBA and a pixel hash. Recognized source metadata is carried in `entry.meta`. Residuals may reference it and the index declares its decoded dimensions and channels. The existing `jpegxl` codec reconstructs the original JPEG file bytes.
 
 ## 1. Overall Layout
 
@@ -112,7 +117,7 @@ Entry fields (defaults apply to older archives for backward compatibility):
 | id | int | contiguous, equal to the array index | 1.0 |
 | path | str | POSIX relative path | 1.0 |
 | kind | str | `image` / `file` | 1.0 |
-| codec | str | pxc / pxc_residual / zlib_residual / webp_lossless / raw / jpegxl / store / zlib / dup | 1.0 |
+| codec | str | pxc / pxc_residual / zlib_residual / webp_lossless / jxl_lossless / raw / jpegxl / store / zlib / dup | 1.0 |
 | offset | int | payload start (logical offset) | 1.0 |
 | length | int | number of bytes the payload occupies in the archive (includes nonce/tag when encrypted) | 1.0 |
 | plain_length | int? | decrypted payload length; **written only for encrypted archives**; the key is absent when unencrypted (keeping the 1.2 index bytes unchanged). Defaults to length when absent | 1.3 |

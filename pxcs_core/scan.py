@@ -8,7 +8,7 @@ from typing import Callable, Optional
 from PIL import Image
 from pxc_core.config import MODE_SPECS
 from pxc_core.i18n import t
-from pxc_core.image_io import is_supported_image_path
+from pxc_core.image_io import is_supported_image_path, png_requires_original
 from .container import PxcsFormatError
 from .webpinfo import is_lossless_webp
 from .paths import SourceFile, natural_key
@@ -59,6 +59,8 @@ def _probe_image(path: Path) -> Optional[ImageProbe]:
             if img.mode not in MODE_SPECS:
                 return None
             fmt = (img.format or path.suffix.lstrip(".")).upper()
+            if fmt == "PNG" and png_requires_original(path):
+                return None
             if fmt == "JPG":
                 fmt = "JPEG"
             if fmt == "TIF":

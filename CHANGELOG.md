@@ -1,7 +1,46 @@
 # Changelog
 
-Format minors 0-6 are all readable. This file records feature-level changes; the byte
+Format minors 0-7 are all readable. This file records feature-level changes; the byte
 layout of each minor is specified in [docs/FORMAT.md](docs/FORMAT.md).
+
+## 1.8.0
+
+- Grouped creation defaults 8-bit residuals to zlib, for both quantized and
+  unquantized deltas. PXC remains the 16-bit fallback and `auto` retains the
+  earlier selection strategy. Quantization settings keep their existing meaning.
+  In one user-reported 52-image comparison, creation time dropped from 398.16 s
+  to 26.92 s while the archive grew from 70.64 MiB to 107.58 MiB. Both runs
+  recorded zero lossy deltas.
+
+- Default extraction restores original bytes where possible and writes reconstructed
+  JPEG/WebP pixels losslessly. Add explicit restore modes, classify collisions
+  using output extensions, and retain `--lossless` as a pixels alias.
+- Report per-entry integrity, pixel hash and original-byte coverage with
+  `verify --json`. Source coverage gaps exit 3. Separate image/file duplicates
+  and archive/extraction loss counts.
+- Add exact JPEG deltas and pixel-lossless JXL for oversized or failed PNG WebP
+  keyframes. Archives using the new codec require format 1.7.
+- Share indexes in parallel reads and avoid extra pixel scans and temporary copies.
+- Add `tools/pxcs_recovery.py` for optional block repair sidecars.
+
+- Fix modular quantization aliasing large black/white changes to tiny noise.
+  Quantize true signed differences before modulo reduction: per-channel error is
+  below q; q=0 and existing archive decoding are unchanged.
+- Honor memory/cross-key settings in normal mode and return partial/self-check
+  exit codes consistently with explicit create mode.
+- Keep binary XOR residual samples in {0, 1} for both PXC and zlib.
+
+
+- Adaptive grouping uses proportional 120-edge gray/RGB/alpha descriptors, pixel
+  coverage, foreground guards, and multiple representatives. The legacy strategy
+  remains selectable with `--similarity legacy`.
+- Reference planning shortlists legal predecessors and compares small compressed
+  residuals using the effective quantization step. Missing thumbnails affect only
+  their own links. No archive-format change.
+- Expose similarity-size/match/tolerance; honor thumbnail working-memory budgets.
+- Fall back to exact PXC residuals for non-8-bit samples when zlib is requested.
+- Show pixel keyframes in creation summaries. Development notes and current
+  limitations: docs/GROUPING-1.8.zh-CN.md (Chinese).
 
 ## 1.7.0 (2026-12-14)
 

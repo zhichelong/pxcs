@@ -205,6 +205,16 @@ def canonical_pixel_hash(mode: str, width: int, height: int, data: np.ndarray) -
     return h.digest()
 
 
+def png_requires_original(path: Path) -> bool:
+    """Pillow exposes multichannel 16-bit PNG as 8-bit samples."""
+    with path.open("rb") as stream:
+        header = stream.read(26)
+    return (
+        len(header) == 26 and header[:8] == b"\x89PNG\r\n\x1a\n"
+        and header[12:16] == b"IHDR" and header[24] == 16 and header[25] in {2, 4, 6}
+    )
+
+
 def load_image(
     path: Path,
     compute_file_hash: bool = True,
@@ -213,6 +223,8 @@ def load_image(
     """用 Pillow 读取图片，保持 mode，不自动转换颜色空间。"""
     try:
         with Image.open(path) as img:
+            if img.format == "PNG" and png_requires_original(path):
+                raise UnsupportedImageError("multichannel 16-bit PNG requires original bytes")
             img.load()
             n_frames = int(getattr(img, "n_frames", 1) or 1)
             if n_frames > 1 or bool(getattr(img, "is_animated", False)):
@@ -238,6 +250,8 @@ def load_image_bytes(
     source_file_hash: Optional[bytes] = None,
     source_file_size: int = 0,
     source_format: Optional[str] = None,
+    *,
+    compute_source_pixel_hash: bool = True,
 ) -> ImageData:
     """从内存中的原始图片字节解码（passthrough 模式使用）。"""
     try:
@@ -252,7 +266,10 @@ def load_image_bytes(
                 raise UnsupportedImageError(
                     f"暂不支持 Pillow 模式 {img.mode!r}: {filename}"
                 )
-            image = _image_to_data(img, Path(filename), compute_file_hash=False)
+            image = _image_to_data(
+                img, Path(filename), compute_file_hash=False,
+                compute_source_pixel_hash=compute_source_pixel_hash,
+            )
     except UnsupportedImageError:
         raise
     except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
@@ -271,6 +288,8 @@ def _image_to_data(
     path: Path,
     compute_file_hash: bool,
     compute_source_pixel_hash: bool = True,
+    *,
+    compute_pixel_hash: bool = True,
 ) -> ImageData:
     mode = img.mode
     width, height = img.size
@@ -376,7 +395,7 @@ def _image_to_data(
     source_pixel_hash = (
         sha256_bytes(img.tobytes()) if compute_source_pixel_hash else None
     )
-    pixel_hash = canonical_pixel_hash(mode, width, height, arr)
+    pixel_hash = canonical_pixel_hash(mode, width, height, arr) if compute_pixel_hash else b""
 
     # 纯色 alpha 可以省略整个 alpha 平面；解码时再补回。
     constant_alpha = None
@@ -488,6 +507,10 @@ def save_image(
         quality = max(1, min(100, int(quality)))
 
     if fmt == "PNG":
+        if image.mode in {"I;16L", "I;16B"}:
+            # Pillow's PNG writer accepts native 16-bit grayscale. Numeric sample
+            # values survive this conversion, and extract verifies the readback.
+            img = Image.fromarray(np.ascontiguousarray(image.data[..., 0]))
         pnginfo = _pnginfo_with_xmp(image.xmp)
         if pnginfo is not None:
             kwargs["pnginfo"] = pnginfo
@@ -528,6 +551,7 @@ def save_image(
             kwargs["xmp"] = image.xmp
         if quality is None:
             kwargs["lossless"] = True
+            kwargs["exact"] = True
         else:
             kwargs["quality"] = quality
             kwargs["lossless"] = False
@@ -566,7 +590,10 @@ def verify_saved_image(path: Path, expected: ImageData) -> None:
     """重新打开刚保存的图片，比较样本数组，防止输出格式改变像素。"""
     with Image.open(path) as img:
         img.load()
-        actual = _image_to_data(img, path, compute_file_hash=False)
+        actual = _image_to_data(
+            img, path, compute_file_hash=False, compute_source_pixel_hash=False,
+            compute_pixel_hash=False,
+        )
     if actual.mode != expected.mode:
         # 某些格式会规范化 mode（如 BMP 的 1-bit），像素仍可能一致。
         if actual.data.shape != expected.data.shape or not np.array_equal(actual.data, expected.data):

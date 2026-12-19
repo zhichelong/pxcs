@@ -92,7 +92,9 @@ class RefConsistencyTest(unittest.TestCase):
             return real(writer, entries, result, raw_hash_index, **kwargs)
 
         out = self.root / "a.pxcs"
-        with mock.patch.object(group_commit, "_write_result", side_effect=flaky):
+        from pxcs_core.creation import similarity
+        with mock.patch.object(group_commit, "_write_result", side_effect=flaky), \
+             mock.patch.object(similarity, "plan_tree", return_value=[-1, 0, 1]):
             create_archive(
                 out, [str(src)],
                 CreateOptions(quiet=True, progress=False, threads=2,
@@ -172,10 +174,9 @@ class MetadataResidualTest(unittest.TestCase):
         from pxcs_core.archive import extract_archive
 
         extract_archive(out, dest, quiet=True, threads=1)
-        extracted = dest / "b.jpg"
-        self.assertTrue(extracted.exists())
-        exif = Image.open(extracted).getexif()
-        self.assertEqual(exif.get(0x010E), "pxcs test")
+        extracted = dest / "b.png"
+        with Image.open(extracted) as saved:
+            self.assertEqual(saved.getexif().get(0x010E), "pxcs test")
 
     def test_cross_key_zlib_residual_keeps_meta(self) -> None:
         src = self.root / "cross_meta"

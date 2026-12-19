@@ -19,6 +19,7 @@ from ..format import (
     CODEC_PXC_RESIDUAL,
     CODEC_WEBP_LOSSLESS,
     CODEC_RAW,
+    CODEC_JXL_LOSSLESS,
     CODEC_JPEGXL,
     CODEC_STORE,
     CODEC_ZLIB,
@@ -211,6 +212,12 @@ class GroupCommitter:
         self.raw_hash_index: dict[str, int] = {}
         self.key_registry: list[dict] = []
 
+    def _thumbnail(self, path: Path):
+        if self.opts.similarity_method == "adaptive":
+            from .similarity import thumbnail
+            return thumbnail(path, size=self.opts.similarity_size)
+        return _file_thumbnail(path)
+
     def _pick_cross_key_parent(
         self,
         state: _GroupState, key_item: WorkItem, result: _Result
@@ -220,7 +227,7 @@ class GroupCommitter:
             return None
         if _group_is_lossy(state.members):
             return None
-        if result.codec not in {CODEC_PXC, CODEC_WEBP_LOSSLESS}:
+        if result.codec not in {CODEC_PXC, CODEC_WEBP_LOSSLESS, CODEC_JXL_LOSSLESS}:
             return None
         if result.mode not in {"RGB", "RGBA"}:
             return None
@@ -230,7 +237,7 @@ class GroupCommitter:
         if state.thumbs and state.key_index < len(state.thumbs):
             thumb = state.thumbs[state.key_index]
         if thumb is None:
-            thumb = _file_thumbnail(key_item.source.path)
+            thumb = self._thumbnail(key_item.source.path)
         if thumb is None:
             return None
         folder = os.path.normcase(str(key_item.source.path.parent))
@@ -368,7 +375,7 @@ class GroupCommitter:
             self.stats.deltas += 1
             if result.lossy:
                 self.stats.lossy_deltas += 1
-        elif result.codec in {CODEC_PXC, CODEC_WEBP_LOSSLESS}:
+        elif result.codec in {CODEC_PXC, CODEC_WEBP_LOSSLESS, CODEC_JXL_LOSSLESS}:
             self.stats.keyframes += 1
         state.key_image = result.image
         result.image = None
@@ -377,7 +384,7 @@ class GroupCommitter:
             if state.thumbs and state.key_index < len(state.thumbs):
                 thumb = state.thumbs[state.key_index]
             if thumb is None:
-                thumb = _file_thumbnail(key_item.source.path)
+                thumb = self._thumbnail(key_item.source.path)
             if thumb is not None and result.width > 0 and result.height > 0:
                 self.key_registry.append(
                     {
@@ -493,6 +500,7 @@ class GroupCommitter:
             state.entry_of_member[index] = entry.id
             if is_dup:
                 self.stats.dups += 1
+                self.stats.image_dups += 1
             if entry.codec == CODEC_DUP:
                 self.stats.images += 1
             else:
@@ -509,7 +517,7 @@ class GroupCommitter:
                                 self.stats.max_pixel_error, int(result.max_error)
                             )
                             self.stats.psnr_sum += float(result.psnr)
-                elif entry.codec in {CODEC_PXC, CODEC_WEBP_LOSSLESS}:
+                elif entry.codec in {CODEC_PXC, CODEC_WEBP_LOSSLESS, CODEC_JXL_LOSSLESS}:
                     self.stats.keyframes += 1
             if entry.codec in RESIDUAL_CODECS:
                 self.progress.detail(
@@ -569,6 +577,7 @@ class GroupCommitter:
                         )
                         self.entries.append(entry)
                         self.stats.dups += 1
+                        self.stats.file_dups += 1
                         self.stats.files += 1
                         self.on_committed(entry)
                         continue
@@ -614,6 +623,7 @@ class GroupCommitter:
                     )
                     self.entries.append(entry)
                     self.stats.dups += 1
+                    self.stats.file_dups += 1
                     self.stats.files += 1
                     self.on_committed(entry)
                     continue

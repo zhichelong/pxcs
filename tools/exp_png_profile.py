@@ -37,8 +37,7 @@ def _stages(key: object, path: Path) -> dict[str, float]:
     t1 = time.perf_counter()
     res = make_residual(key, img)  # type: ignore[arg-type]
     t2 = time.perf_counter()
-    res = quantize_residual(res, 12)
-    res = center_residual(res)
+    res = quantize_residual(res, 12, reference=key)
     t3 = time.perf_counter()
     payload = zlib.compress(res.data.tobytes(), 6)
     t4 = time.perf_counter()

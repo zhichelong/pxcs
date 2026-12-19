@@ -63,8 +63,10 @@ def _cluster_by_thumbnail(
     return [bucket for _, bucket in clusters]
 
 
-def _thumbnail_batch_size(group: list[WorkItem], threads: int) -> int:
-    """一波同时解码多少张缩略图：按解码后大小折算，上限约 1 GiB。"""
+def _thumbnail_batch_size(
+    group: list[WorkItem], threads: int, memory_bytes: int = 1 << 30
+) -> int:
+    """按解码工作集和调用方预算限制缩略图并发；至少处理一张。"""
     probe = group[0].probe
     if probe is None or probe.width <= 0 or probe.height <= 0:
         return max(1, min(int(threads), 4))
@@ -72,12 +74,14 @@ def _thumbnail_batch_size(group: list[WorkItem], threads: int) -> int:
     # 解码缓冲 + 一份临时副本 ≈ 每样本 2 字节，不要按 4 估——会把
     # 一波的并发压得太低（12 MP JPEG 只剩 7 张并发）。
     per_image = max(1, int(probe.width) * int(probe.height) * channels * 2)
-    allowed = max(1, (1 << 30) // per_image)
+    allowed = max(1, max(1, memory_bytes) // per_image)
     return max(1, min(int(threads), allowed))
 
 
 def _split_similar_groups(
-    groups: list[list[WorkItem]], threads: int, enabled: bool = True
+    groups: list[list[WorkItem]], threads: int, enabled: bool = True,
+    *, method: str = "legacy", size: int = 120, minimum: float = 0.5,
+    tolerance: int = 3, memory_bytes: int = 1 << 30,
 ) -> tuple[list[list[WorkItem]], int, dict[Path, np.ndarray]]:
     """把同分辨率的大组按内容切开，返回 (新分组, 被切开的组数, 缩略图)。
 
@@ -85,6 +89,15 @@ def _split_similar_groups(
     """
     if not enabled:
         return groups, 0, {}
+    from functools import partial
+    from . import similarity
+    load_thumbnail = (
+        partial(similarity.thumbnail, size=size) if method == "adaptive" else _file_thumbnail
+    )
+    cluster = (
+        partial(similarity.cluster, minimum=minimum, tolerance=tolerance)
+        if method == "adaptive" else _cluster_by_thumbnail
+    )
     out: list[list[WorkItem]] = []
     split_count = 0
     thumb_map: dict[Path, np.ndarray] = {}
@@ -94,13 +107,13 @@ def _split_similar_groups(
         缩略图要解码整张图（JPEG 有 draft 捷径，PNG 没有），一次解 24 张
         4K RGBA 就是好几个 GB。按"一波约 1 GiB"分批，避免峰值失控。
         """
-        batch = _thumbnail_batch_size(members, threads)
+        batch = _thumbnail_batch_size(members, threads, memory_bytes)
         thumb_list: list[Optional[np.ndarray]] = []
         with cf.ThreadPoolExecutor(max_workers=batch) as pool:
             for start in range(0, len(members), batch):
                 chunk = members[start:start + batch]
                 thumb_list.extend(
-                    pool.map(_file_thumbnail, [item.source.path for item in chunk])
+                    pool.map(load_thumbnail, [item.source.path for item in chunk])
                 )
         return thumb_list
 
@@ -118,7 +131,7 @@ def _split_similar_groups(
         for item, thumb in zip(group, thumbs):
             if thumb is not None:
                 thumb_map[item.source.path] = thumb
-        clusters = _cluster_by_thumbnail(group, thumbs)
+        clusters = cluster(group, thumbs)
         if len(clusters) > 1:
             split_count += 1
         out.extend(clusters)

@@ -20,6 +20,21 @@ def create_archive(
         raise PxcsFormatError(t("archive.option_algorithm", value=opts.algorithm))
     if opts.reference not in {"auto", "chain", "anchor", "none"}:
         raise PxcsFormatError(t("archive.option_reference", value=opts.reference))
+    if opts.similarity_method not in {"adaptive", "legacy"}:
+        raise PxcsFormatError(t("archive.option_similarity"))
+    if not 32 <= opts.similarity_size <= 256:
+        raise PxcsFormatError(t("archive.option_similarity_size"))
+    if not 0.0 < opts.similarity_match <= 1.0:
+        raise PxcsFormatError(t("archive.option_similarity_match"))
+    if not 0 <= opts.similarity_tolerance <= 32:
+        raise PxcsFormatError(t("archive.option_similarity_tolerance"))
+    if opts.group_mode == "natural" and opts.similarity_method != "legacy":
+        # The legacy natural engine has its own search path; do not imply it
+        # implements adaptive grouped selection.
+        from dataclasses import replace
+        opts = replace(opts, similarity_method="legacy")
+    if opts.jpeg_pixel_lossless and opts.group_mode == "natural":
+        raise PxcsFormatError(t("archive.jpeg_lossless_group"))
     if opts.group_mode not in {"resolution", "regex", "natural"}:
         raise PxcsFormatError(t("archive.option_group_mode", value=opts.group_mode))
     if not (0 <= opts.delta_quant <= 255):
@@ -55,7 +70,7 @@ def create_archive(
             raise PxcsFormatError(t("archive.option_group_fallback"))
     if opts.parallel_groups < 0:
         raise PxcsFormatError(t("archive.option_parallel_groups"))
-    if opts.keyframe_codec not in {"auto", "pxc", "webp"}:
+    if opts.keyframe_codec not in {"auto", "pxc", "webp", "jxl"}:
         raise PxcsFormatError(t("archive.option_keyframe_codec", value=opts.keyframe_codec))
     if not (0 <= opts.webp_method <= 6):
         raise PxcsFormatError(t("archive.option_webp_method"))

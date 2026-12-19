@@ -83,7 +83,7 @@ class PxcsTests(unittest.TestCase):
 
         with ArchiveReader(archive) as reader:
             codecs = {e.codec for e in reader.entries}
-            self.assertIn(CODEC_PXC_RESIDUAL, codecs)
+            self.assertIn(CODEC_ZLIB_RESIDUAL, codecs)
             self.assertIn(CODEC_RAW, codecs)
             self.assertIn(CODEC_DUP, codecs)
             self.assertTrue({CODEC_PXC, CODEC_RAW} & codecs)
@@ -208,13 +208,13 @@ class PxcsTests(unittest.TestCase):
         self.assertEqual(stats.deltas, 1)
         with ArchiveReader(archive) as reader:
             self.assertIn(reader.entries[0].codec, {CODEC_RAW, CODEC_JPEGXL})
-            self.assertEqual(reader.entries[1].codec, CODEC_PXC_RESIDUAL)
+            self.assertEqual(reader.entries[1].codec, CODEC_ZLIB_RESIDUAL)
             self.assertEqual(reader.entries[1].ref, 0)
         self.assertEqual(verify_archive(archive).failed, 0)
 
         out = self.tmp / "jpeg_delta_out"
         extract_archive(archive, out, quiet=True)
-        with Image.open(out / "p1.jpg") as im:
+        with Image.open(out / "p1.png") as im:
             im.load()
             self.assertEqual(im.size, (1024, 1024))
 
@@ -545,7 +545,7 @@ class PxcsTests(unittest.TestCase):
         out = self.tmp / "lossy_out"
         extract = extract_archive(archive, out, quiet=True)
         self.assertEqual(extract.failed, 0)
-        self.assertTrue((out / "p1.jpg").exists())
+        self.assertTrue((out / "p1.png").exists())
 
     def test_duplicate_png_not_lossy_dup(self) -> None:
         img = _gradient(96, 96)

@@ -129,12 +129,58 @@ python pxcs.py extract C:\pxcs-demo\demo.pxcs -o C:\pxcs-restored
 | `--threads N` | worker 线程数（默认用满所有核） |
 | `--parallel-groups N` | 同时在跑的组数（默认自动） |
 | `--memory-limit 4G` | 创建任务的内存预算（默认可用物理内存的 60%） |
-| `--fast` | 速度优先：无损残差改用 zlib |
+| `--residual-codec zlib\|pxc\|auto` | 差分残差压缩方式，默认 `zlib`。详见下方实测。 |
+| `--fast` | 显式选择 zlib，优先于 `--residual-codec` |
 | `--no-cluster` | 关闭按缩略图的组内切分 |
-| `--no-jxl` | 关闭 JPEG XL 重打包（写出 1.2 格式，旧程序可读） |
+| `--no-jxl` | 关闭 JPEG XL 重打包及 PNG 的无损 JXL 回退 |
 | `--volumes --volume-size 4G` | 分卷 |
 | `--ask-password` / `--password-file PATH` | 加密归档 |
 | `--group-mode resolution\|regex\|natural` | 分组方式 |
+
+### 差分编码：创建速度与归档体积
+
+用户实测，同一组 52 张图（原始大小 579.76 MiB），两次均记录 51 张差分、
+0 张有损差分。耗时取最终完成摘要中的总耗时。
+
+| 残差编码 | 创建总耗时 | 归档大小 | 占原始体积 |
+|---|---:|---:|---:|
+| PXC（旧配置） | 398.16 秒 | 70.64 MiB | 12.18% |
+| zlib（新默认） | 26.92 秒 | 107.58 MiB | 18.56% |
+
+这组素材用 zlib 后，创建耗时缩短 **93.2%**（约快 **14.8 倍**），归档多占
+**36.94 MiB**（比 PXC 大 **52.3%**）。实际差距随素材和机器而变。
+
+批量打包优先用默认的 `zlib`。如果长期保存更在意空间，可以试
+`pxcs create -i "图集" -o "图集.pxcs" --residual-codec pxc`。普通模式从
+`config.json` 的 `create.residual_codec` 读取设置。若同时指定 `--fast`，
+程序优先选 zlib。16 位残差使用 PXC，`natural` 模式也沿用 PXC。
+
+是否量化由量化设置和输入类型决定。两种编码都能精确保存 `q=0` 的残差。
+
+### 提取方式和校验报告
+
+| 用法 | 行为 |
+|---|---|
+| `extract` 或 `--restore auto` | 优先恢复原文件字节。重建的 JPEG/WebP 写为 PNG 或 TIFF，其他可无损保存的输出沿用原格式。 |
+| `--restore original` | 要求所有选中条目可恢复原字节。发现不可恢复条目时在写入前报错。 |
+| `--restore pixels` | 写出图像重建像素，使用 PNG 或 TIFF。旧 `--lossless` 是兼容别名。 |
+| `--restore reencode` | 显式有损重编码 JPEG/WebP，默认质量参数 95。单独指定 `--quality` 也会进入此模式。 |
+| `--restore legacy` | 沿用 1.7 的默认提取策略。 |
+
+提取前按实际输出扩展名检查同名冲突。用 `--on-conflict error/skip/rename`
+选取处理方式。恢复摘要分别显示归档时已量化和提取时有损重编码的数量。
+
+`verify --json` 按条目报告载荷、重建像素哈希和原始字节哈希的覆盖。
+`verify --level source` 会与归档记录的源文件 SHA-256 核对。某条目没有可恢复
+的原始码流或历史文件未记录源哈希时，报告该项无法提供。全部检查正常时退出
+0，有实际失败时退出 1，源字节验证覆盖不足时退出 3。
+
+`create --preset pixel-lossless` 关闭差分量化，原 `lossless` 名称继续可用。
+`--jpeg-pixel-lossless` 只约束 JPEG 的解码像素，适用于 `resolution` 和
+`regex` 分组。JPEG 原文件、无损重打包 JXL 和可用的像素载荷按体积择优。
+PNG 的 WebP 关键帧超出 16383 像素单边限制或编码失败时，尝试像素无损 JXL，
+并作解码回验。JXL 不适用或不节省空间时保存原文件。当前 Pillow 无法保留的
+多通道 16-bit PNG 也以原始文件保存。
 
 ## 格式与规格
 
@@ -150,8 +196,8 @@ python pxcs.py extract C:\pxcs-demo\demo.pxcs -o C:\pxcs-restored
 `pxcs.py` 是上面文档里描述的归档 CLI；`pxc.py` 是更早的单图工具（裸 `.pxc` codec 流，
 已被 `.pxcs` 取代），保留它是为了让旧文件还能读。
 
-格式版本：读取端支持 minor 0–6。默认写出 `1.2`（加密时 `1.3`，含 `jpegxl` 条目时 `1.4`；
-跨 mode 残差引用为 `1.5`；zlib 残差带 `entry.meta` 元数据为 `1.6`），
+格式版本：读取端支持 minor 0–7。默认写出 `1.2`（加密时 `1.3`，含 `jpegxl` 条目时 `1.4`；
+跨 mode 残差引用为 `1.5`；zlib 残差带 `entry.meta` 元数据为 `1.6`，PNG 像素无损 JXL 关键帧为 `1.7`），
 所以普通归档旧读取程序仍然能打开，只有用到新语义的归档才要求新版。
 
 ## 正确性保证
@@ -183,3 +229,5 @@ Beta。格式已经稳定到可以存真实档案（作者自己的图集就在�
 MIT，见 [LICENSE](LICENSE)。第三方组件及其许可证见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 维护模块划分与验证约定见 [维护说明](docs/MAINTENANCE.zh-CN.md)。
+
+1.8 开发分支的分组策略、参数与限制见 [分组开发记录](docs/GROUPING-1.8.zh-CN.md)。

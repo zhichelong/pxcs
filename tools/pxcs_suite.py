@@ -354,7 +354,7 @@ def main(argv: list[str] | None = None) -> int:
         payload = {"options": {"threads": args.threads,
                                "parallel_groups": args.parallel_groups,
                                "tile_size": args.tile_size or None,
-                               "residual_codec": args.residual_codec or "auto"},
+                               "residual_codec": options.residual_codec},
                    "records": records}
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
         Path(args.out).write_text(

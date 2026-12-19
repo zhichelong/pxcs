@@ -2,12 +2,17 @@
 
 本文记录 PXCS 的二进制布局、版本历史和兼容规则。所有整数均为小端序。
 
-- 当前实现：1.6（最高支持 minor=6）
+- 当前实现：1.7（最高支持 minor=7）
+- 使用 `jxl_lossless` 的归档需要 minor=7。
 - 未加密归档写出 minor=2（与 1.2 完全一致）
 - 含 jpegxl 条目的归档写出 minor=4（旧程序会报未知 codec）
 - 含跨 mode 参考（RGB key -> 常数 alpha 的 RGBA 差分）的归档写出 minor=5（1.5 及更旧程序会拒绝）
 - zlib 残差条目在索引 entry.meta 里保存 ICC/EXIF/XMP 等元数据；出现它时写出 minor=6（旧读者会丢元数据，故明确拒绝）。
 - 加密归档写出 minor=3
+
+### PNG 的像素无损 JXL 关键帧（1.7）
+
+`jxl_lossless` 保存 8-bit RGB/RGBA 的 JPEG XL 像素码流，记录像素哈希，已识别的源元数据使用索引 `entry.meta`。它是可供残差引用的关键帧，解码时按索引约束尺寸和通道。`jpegxl` 仍表示恢复原始 JPEG 字节的旧编码。
 
 ## 1. 整体布局
 
@@ -112,7 +117,7 @@ flags：
 | id | int | 连续，等于数组下标 | 1.0 |
 | path | str | POSIX 相对路径 | 1.0 |
 | kind | str | `image` / `file` | 1.0 |
-| codec | str | pxc / pxc_residual / zlib_residual / webp_lossless / raw / jpegxl / store / zlib / dup | 1.0 |
+| codec | str | pxc / pxc_residual / zlib_residual / webp_lossless / jxl_lossless / raw / jpegxl / store / zlib / dup | 1.0 |
 | offset | int | payload 起始（逻辑偏移） | 1.0 |
 | length | int | payload 在归档中占用的字节数（加密时含 nonce/tag） | 1.0 |
 | plain_length | int? | 解密后的 payload 长度；**仅加密归档写入**，未加密时不出现该键（保持 1.2 索引字节不变）。缺省视为等于 length | 1.3 |

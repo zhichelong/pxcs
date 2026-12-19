@@ -272,7 +272,10 @@ class GroupedCreator:
             g for g in groups if g and g[0].probe is not None
         ]
         self.image_groups, split_groups, group_thumbs = _split_similar_groups(
-            self.image_groups, self.threads, enabled=bool(self.opts.cluster_similar)
+            self.image_groups, self.threads, enabled=bool(self.opts.cluster_similar),
+            method=self.opts.similarity_method, size=self.opts.similarity_size,
+            minimum=self.opts.similarity_match, tolerance=self.opts.similarity_tolerance,
+            memory_bytes=min(1 << 30, self.budget_bytes)
         )
         if split_groups and not self.opts.quiet:
             print(t("create.similar_split", groups=split_groups))
@@ -442,9 +445,24 @@ class GroupedCreator:
                     # 跨组引用的 key 可能已经很深；组内局部深度必须留出
                     # 255 - key_depth 的余量，否则最终条目 depth 会越界。
                     plan_depth = _local_plan_depth(plan_depth, state.key_depth)
-                    state.parents = _plan_reference_tree(
-                        state.thumbs, state.key_index, plan_depth
-                    )
+                    if self.opts.similarity_method == "adaptive" and self.opts.cluster_similar:
+                        from .similarity import plan_tree
+                        quant = (
+                            (self.opts.quant_list[0] if self.opts.quant_list else self.opts.delta_quant)
+                            if _group_is_lossy(state.members)
+                            and not (
+                                self.opts.jpeg_pixel_lossless and state.members[0].probe
+                                and state.members[0].probe.format == "JPEG"
+                            ) else 0
+                        )
+                        state.parents = plan_tree(
+                            state.thumbs, state.key_index, plan_depth,
+                            quant=quant, tolerance=self.opts.similarity_tolerance,
+                        )
+                    else:
+                        state.parents = _plan_reference_tree(
+                            state.thumbs, state.key_index, plan_depth
+                        )
                     state.depths = [0] * len(state.members)
                     for index in range(state.key_index + 1, len(state.members)):
                         parent = state.parents[index]

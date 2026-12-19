@@ -25,12 +25,14 @@ from __future__ import annotations
 import hashlib
 import json
 import struct
+import threading
 import uuid
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
+from pxc_core.config import MAX_PIXELS
 from pxc_core.errors import PxcCorruptionError, PxcFormatError, PxcVersionError
 from pxc_core.i18n import t
 from pxc_core.utils import crc32, sha256_bytes
@@ -51,6 +53,7 @@ from .format import (
     CODEC_PXC_RESIDUAL,
     CODEC_WEBP_LOSSLESS,
     CODEC_RAW,
+    CODEC_JXL_LOSSLESS,
     CODEC_JPEGXL,
     CODEC_STORE,
     CODEC_ZLIB,
@@ -77,6 +80,7 @@ from .format import (
     VERSION_MAJOR,
     VERSION_MINOR,
     WRITE_MINOR_CRYPTO,
+    WRITE_MINOR_JXL_LOSSLESS,
     WRITE_MINOR_JPEGXL,
     WRITE_MINOR_META,
     WRITE_MINOR_MODEREF,
@@ -101,7 +105,7 @@ class PxcsCorruptionError(PxcCorruptionError):
 
 _VALID_IMAGE_CODECS = {
     CODEC_PXC, CODEC_PXC_RESIDUAL, CODEC_ZLIB_RESIDUAL,
-    CODEC_WEBP_LOSSLESS, CODEC_RAW, CODEC_JPEGXL, CODEC_DUP,
+    CODEC_WEBP_LOSSLESS, CODEC_JXL_LOSSLESS, CODEC_RAW, CODEC_JPEGXL, CODEC_DUP,
 }
 _VALID_FILE_CODECS = FILE_CODECS
 _HEX_LEN = 64
@@ -471,6 +475,8 @@ class ArchiveWriter:
                 # 残差参考了不同 mode 的 key：旧读者会在 reconstruct 时失败，
                 # 用更高的 minor 让它在加载阶段就明确拒绝。
                 minor = max(minor, WRITE_MINOR_MODEREF)
+            if any(e.codec == CODEC_JXL_LOSSLESS for e in entries):
+                minor = max(minor, WRITE_MINOR_JXL_LOSSLESS)
             if any(e.meta for e in entries):
                 minor = max(minor, WRITE_MINOR_META)
             if self.crypto is not None:
@@ -544,6 +550,8 @@ class ArchiveReader:
                 raise ValueError("path or source required")
             source = open_source(Path(path))
         self._source = source
+        # Parallel operations share the validated index and serialize only file reads.
+        self._read_lock = threading.Lock()
         self.path = Path(path) if path is not None else source.path
         self.volume_paths: list[Path] = list(getattr(source, "volume_paths", []))
         self.logical_size = int(source.size)
@@ -814,6 +822,12 @@ class ArchiveReader:
             if entry.kind == "image":
                 if entry.width <= 0 or entry.height <= 0:
                     raise PxcsFormatError(t("container.image_size"))
+                if entry.codec == CODEC_JXL_LOSSLESS and (
+                    entry.mode not in {"RGB", "RGBA"}
+                    or entry.width * entry.height > MAX_PIXELS
+                    or not entry.pixel_sha256 or entry.ref is not None
+                ):
+                    raise PxcsFormatError(t("container.image_size"))
                 if entry.pixel_sha256 and len(entry.pixel_sha256) != _HEX_LEN:
                     raise PxcsFormatError(t("container.pixel_sha"))
                 if not (0 <= entry.quant <= 255):
@@ -837,7 +851,7 @@ class ArchiveReader:
             if entry.codec in {CODEC_PXC_RESIDUAL, CODEC_ZLIB_RESIDUAL}:
                 if ref.codec not in (
                     CODEC_PXC, CODEC_PXC_RESIDUAL, CODEC_ZLIB_RESIDUAL,
-                    CODEC_WEBP_LOSSLESS, CODEC_RAW, CODEC_JPEGXL
+                    CODEC_WEBP_LOSSLESS, CODEC_JXL_LOSSLESS, CODEC_RAW, CODEC_JPEGXL
                 ):
                     raise PxcsFormatError(t("container.ref_pixel"))
 
@@ -891,6 +905,13 @@ class ArchiveReader:
                     required=WRITE_MINOR_JPEGXL,
                 )
             )
+        if minor < WRITE_MINOR_JXL_LOSSLESS and any(
+            e.codec == CODEC_JXL_LOSSLESS for e in entries
+        ):
+            raise PxcsFormatError(t(
+                "container.minor_feature", minor=minor,
+                feature=CODEC_JXL_LOSSLESS, required=WRITE_MINOR_JXL_LOSSLESS,
+            ))
         if minor < WRITE_MINOR_META and any(e.meta for e in entries):
             raise PxcsFormatError(
                 t(
@@ -943,7 +964,8 @@ class ArchiveReader:
             return b""
         if entry.length == 0:
             return b""
-        data = self._source.read_at(entry.offset, entry.length)
+        with self._read_lock:
+            data = self._source.read_at(entry.offset, entry.length)
         if len(data) != entry.length:
             raise PxcsCorruptionError(t("container.entry_data_short", path=entry.path))
         if self.crypto is not None:

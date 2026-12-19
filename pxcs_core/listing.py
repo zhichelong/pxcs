@@ -11,6 +11,7 @@ from .format import (
     CODEC_PXC,
     CODEC_PXC_RESIDUAL,
     CODEC_WEBP_LOSSLESS,
+    CODEC_JXL_LOSSLESS,
     CODEC_RAW,
     CODEC_JPEGXL,
     CODEC_ZLIB_RESIDUAL,
@@ -104,7 +105,7 @@ def archive_info(archive: Path, *, password: Optional[str] = None) -> str:
         files = len(reader.entries) - images
         keyframes = sum(
             1 for e in reader.entries
-            if e.codec in {CODEC_PXC, CODEC_WEBP_LOSSLESS}
+            if e.codec in {CODEC_PXC, CODEC_WEBP_LOSSLESS, CODEC_JXL_LOSSLESS}
         )
         deltas = sum(
             1 for e in reader.entries
@@ -114,7 +115,8 @@ def archive_info(archive: Path, *, password: Optional[str] = None) -> str:
             1 for e in reader.entries
             if e.codec in {CODEC_RAW, CODEC_JPEGXL} and e.kind == "image"
         )
-        dups = sum(1 for e in reader.entries if e.codec == CODEC_DUP)
+        image_dups = sum(1 for e in reader.entries if e.codec == CODEC_DUP and e.kind == "image")
+        file_dups = sum(1 for e in reader.entries if e.codec == CODEC_DUP and e.kind == "file")
         max_depth = max((e.depth for e in reader.entries), default=0)
         lossy = sum(1 for e in reader.entries if e.lossy)
         lines = [
@@ -136,7 +138,8 @@ def archive_info(archive: Path, *, password: Optional[str] = None) -> str:
                 deltas=deltas,
                 lossy=lossy,
                 raw=raws,
-                dups=dups,
+                image_dups=image_dups,
+                file_dups=file_dups,
             ),
             t("info.max_depth", depth=max_depth),
             t("info.original", size=human_size(original)),

@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """PXCS 命令行入口。
 
 PXCS 面向“一批相似图片”的归档：图片在集合内部做跨图差分，
@@ -38,7 +38,8 @@ from pxcs_core.crypto import (
     PxcPasswordRequired,
     set_allow_expensive_kdf,
 )
-from pxcs_core.format import APP_VERSION, VERSION_STRING
+from pxcs_core.format import APP_VERSION, DEFAULT_RESIDUAL_CODEC, VERSION_STRING
+from pxcs_core.extract import RESTORE_MODES
 from pxcs_core.settings import load_settings
 from pxcs_core.volumes import DEFAULT_VOLUME_SIZE, MIN_VOLUME_SIZE
 
@@ -164,6 +165,18 @@ def _add_common_create(parser: argparse.ArgumentParser, settings: dict) -> None:
         default=str(create_cfg.get("group_mode", "resolution")),
         help=t("cli.group_mode_help"),
     )
+    parser.add_argument("--similarity", choices=("adaptive", "legacy"),
+                        default=str(create_cfg.get("similarity_method", "adaptive")),
+                        help=t("cli.similarity_help"))
+    parser.add_argument("--similarity-size", type=int,
+                        default=int(create_cfg.get("similarity_size", 120)),
+                        help=t("cli.similarity_size_help"))
+    parser.add_argument("--similarity-match", type=float,
+                        default=float(create_cfg.get("similarity_match", 0.5)),
+                        help=t("cli.similarity_match_help"))
+    parser.add_argument("--similarity-tolerance", type=int,
+                        default=int(create_cfg.get("similarity_tolerance", 3)),
+                        help=t("cli.similarity_tolerance_help"))
     parser.add_argument(
         "--group-regex",
         default=str(create_cfg.get("group_regex", r"\d+_p")),
@@ -208,7 +221,7 @@ def _add_common_create(parser: argparse.ArgumentParser, settings: dict) -> None:
     parser.add_argument(
         "--residual-codec",
         choices=["auto", "zlib", "pxc"],
-        default=str(create_cfg.get("residual_codec", "auto")),
+        default=str(create_cfg.get("residual_codec", DEFAULT_RESIDUAL_CODEC)),
         help=t("cli.residual_codec_help"),
     )
     parser.add_argument(
@@ -224,7 +237,7 @@ def _add_common_create(parser: argparse.ArgumentParser, settings: dict) -> None:
     )
     parser.add_argument(
         "--preset",
-        choices=("lossless", "balanced", "max", "custom"),
+        choices=("pixel-lossless", "lossless", "balanced", "max", "custom"),
         default=str(create_cfg.get("preset", "custom")),
         help=t("cli.preset_help"),
     )
@@ -257,6 +270,11 @@ def _add_common_create(parser: argparse.ArgumentParser, settings: dict) -> None:
         "--no-cluster",
         action="store_true",
         help=t("cli.no_cluster_help"),
+    )
+    parser.add_argument(
+        "--jpeg-pixel-lossless", action="store_true",
+        default=bool(create_cfg.get("jpeg_pixel_lossless", False)),
+        help=t("cli.jpeg_pixel_lossless_help"),
     )
     parser.add_argument(
         "--no-jxl",
@@ -307,7 +325,7 @@ def _add_common_create(parser: argparse.ArgumentParser, settings: dict) -> None:
     parser.add_argument("--search", type=int, default=24, help=t("cli.search_help"))
     parser.add_argument(
         "--keyframe-codec",
-        choices=["auto", "pxc", "webp"],
+        choices=["auto", "pxc", "webp", "jxl"],
         default="auto",
         help=t("cli.keyframe_codec_help"),
     )
@@ -428,6 +446,7 @@ def build_parser(settings: dict) -> argparse.ArgumentParser:
     extract.add_argument(
         "--name", nargs="*", default=None, help=t("cli.extract_name_help")
     )
+    extract.add_argument("--restore", choices=RESTORE_MODES, help=t("cli.restore_help"))
     extract.add_argument(
         "--quality", type=_parse_quality, default=None, help=t("cli.extract_quality_help")
     )
@@ -454,6 +473,7 @@ def build_parser(settings: dict) -> argparse.ArgumentParser:
         default=None,
         help=t("cli.verify_level_help"),
     )
+    verify.add_argument("--json", action="store_true", help=t("cli.verify_json_help"))
     _add_password_input_read(verify)
 
     info = sub.add_parser("info", help=t("cli.info_help"))
@@ -597,11 +617,21 @@ def _run_normal_create(folder: Path, settings: dict) -> int:
         detail_lines=int(settings["progress"]["detail_lines"]),
         progress_refresh_seconds=float(settings["progress"]["refresh_seconds"]),
         group_mode=str(create_cfg.get("group_mode", "resolution")),
+        similarity_method=str(create_cfg.get("similarity_method", "adaptive")),
+        similarity_size=int(create_cfg.get("similarity_size", 120)),
+        similarity_match=float(create_cfg.get("similarity_match", 0.5)),
+        similarity_tolerance=int(create_cfg.get("similarity_tolerance", 3)),
+        memory_limit_mb=int(create_cfg.get("memory_limit_mb", 0)),
+        decode_raw=bool(create_cfg.get("decode_raw", False)),
+        key_ref_scope=str(create_cfg.get("key_ref_scope", "off")),
+        key_ref_distance=float(create_cfg.get("key_ref_distance", 5.0)),
+        key_ref_min_saving=float(create_cfg.get("key_ref_min_saving", 0.8)),
         group_regex=str(create_cfg.get("group_regex", r"\d+_p")),
         group_regex_fallback=str(create_cfg.get("group_regex_fallback", "resolution")),
+        jpeg_pixel_lossless=bool(create_cfg.get("jpeg_pixel_lossless", False)),
         delta_quant=int(create_cfg.get("delta_quant", 12)),
         delta_quant_max=int(create_cfg.get("delta_quant_max", 16)),
-        residual_codec=str(create_cfg.get("residual_codec", "auto")),
+        residual_codec=str(create_cfg.get("residual_codec", DEFAULT_RESIDUAL_CODEC)),
         residual_min_zero_fraction=float(
             create_cfg.get("residual_min_zero_fraction", 0.40)
         ),
@@ -616,8 +646,11 @@ def _run_normal_create(folder: Path, settings: dict) -> int:
     )
     code = 1
     try:
-        create_archive(output, [str(folder)], opts)
-        code = 0
+        stats = create_archive(output, [str(folder)], opts)
+        code = 3 if getattr(stats, "skipped", 0) else 0
+    except PxcsSelfCheckError as exc:
+        print(t("cli.fail", reason=exc), file=sys.stderr)
+        code = 4
     except (PxcError, OSError, ValueError) as exc:
         print(t("cli.fail", reason=exc), file=sys.stderr)
     _pause_normal_mode(settings)
@@ -701,10 +734,11 @@ def _apply_create_preset(opts, args):
     preset = str(getattr(args, "preset", "custom") or "custom")
     if preset == "custom":
         return opts
-    if preset == "lossless":
-        # 像素精确：所有图都走像素编码，不做任何量化。
-        changes = dict(algorithm="pixel", delta_quant=0, delta_quant_max=0,
-                       tree_depth=8)
+    if preset in {"lossless", "pixel-lossless"}:
+        if any(getattr(args, "quant_list", None) or ()):
+            raise PxcsFormatError(t("cli.pixel_lossless_quant_conflict"))
+        # Auto retains compact source bytes where pixel encoding costs more.
+        changes = dict(delta_quant=0, delta_quant_max=0, quant_list=(), tree_depth=8)
     elif preset == "balanced":
         changes = dict(algorithm="auto", delta_quant=12, delta_quant_max=16,
                        tree_depth=0)
@@ -792,6 +826,10 @@ def _command_create(args: argparse.Namespace, settings: dict) -> int:
         overwrite=args.overwrite,
         quiet=args.quiet,
         group_mode=args.group_mode,
+        similarity_method=args.similarity,
+        similarity_size=args.similarity_size,
+        similarity_match=args.similarity_match,
+        similarity_tolerance=args.similarity_tolerance,
         group_regex=args.group_regex,
         group_regex_fallback=args.group_regex_fallback,
         delta_quant=args.delta_quant,
@@ -806,6 +844,7 @@ def _command_create(args: argparse.Namespace, settings: dict) -> int:
         residual_min_zero_fraction=args.residual_min_zero,
         cluster_similar=not args.no_cluster,
         jpegxl=not args.no_jxl,
+        jpeg_pixel_lossless=args.jpeg_pixel_lossless,
         parallel_groups=args.parallel_groups,
         memory_limit_mb=_memory_limit_mb(args.memory_limit),
         show_groups=args.show_groups,
@@ -842,6 +881,7 @@ def _command_extract(args: argparse.Namespace) -> int:
             overwrite=args.overwrite,
             quality=args.quality,
             lossless=args.lossless,
+            restore=args.restore,
             verbose=args.verbose,
             quiet=args.quiet,
             password=password,
@@ -928,9 +968,13 @@ def main(argv: list[str] | None = None) -> int:
             def run(password: Optional[str]) -> int:
                 level = args.level or ("quick" if args.quick else None)
                 stats = verify_archive(
-                    Path(args.archive), level=level, password=password
+                    Path(args.archive), level=level, password=password, as_json=args.json
                 )
-                return 0 if stats.failed == 0 else 1
+                if stats.failed:
+                    return 1
+                if level == "source" and stats.coverage["original"]["unavailable"]:
+                    return 3
+                return 0
 
             return _run_with_password(run, provided, interactive=_interactive())
 

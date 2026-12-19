@@ -186,7 +186,9 @@ class CompareToolTests(unittest.TestCase):
         code, out, err = _run([str(lossy), str(lossy_again)])
         self.assertEqual(code, EXIT_EQUIVALENT, out + err)
 
-        plain = self._make("plain-delta.pxcs", jpeg_src, delta_quant=0)  # pxc_residual
+        plain = self._make(
+            "plain-delta.pxcs", jpeg_src, delta_quant=0, residual_codec="pxc"
+        )
         with ArchiveReader(lossy) as reader:
             self.assertIn("zlib_residual", {entry.codec for entry in reader.entries})
         with ArchiveReader(plain) as reader:

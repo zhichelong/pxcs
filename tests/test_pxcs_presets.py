@@ -1,4 +1,4 @@
-﻿"""--preset 的映射与端到端行为。"""
+"""--preset 的映射与端到端行为。"""
 from __future__ import annotations
 
 import tempfile
@@ -23,7 +23,7 @@ def _args(**kw):
 class PresetMappingTest(unittest.TestCase):
     def test_lossless_disables_quantization(self) -> None:
         opts = _apply_create_preset(CreateOptions(), _args(preset="lossless"))
-        self.assertEqual(opts.algorithm, "pixel")
+        self.assertEqual(opts.algorithm, "auto")
         self.assertEqual(opts.delta_quant, 0)
         self.assertEqual(opts.delta_quant_max, 0)
         self.assertEqual(opts.tree_depth, 8)
@@ -72,9 +72,21 @@ class PresetEndToEndTest(unittest.TestCase):
         out = self.root / "l.pxcs"
         stats = create_archive(out, [str(self.src)], opts)
         self.assertEqual(stats.lossy_deltas, 0)
-        self.assertEqual(stats.raw_images, 0)
+
+        from pxcs_core.archive import extract_archive
+        from pxcs_core.format import RESIDUAL_CODECS
+
+        restored = self.root / "restored"
+        self.assertEqual(extract_archive(out, restored, quiet=True).extracted, 2)
         with ArchiveReader(out) as reader:
-            self.assertTrue(all(e.codec != "raw" for e in reader.entries))
+            self.assertTrue(all(e.quant == 0 for e in reader.entries))
+            self.assertIn(reader.entries[0].codec, {"raw", "jpegxl"})
+            for entry in reader.entries:
+                suffix = ".png" if entry.codec in RESIDUAL_CODECS else ".jpg"
+                with Image.open(self.src / entry.path) as original, Image.open(
+                    (restored / entry.path).with_suffix(suffix)
+                ) as actual:
+                    np.testing.assert_array_equal(np.asarray(actual), np.asarray(original))
 
 
 if __name__ == "__main__":

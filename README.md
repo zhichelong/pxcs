@@ -144,12 +144,61 @@ Useful `create` flags:
 | `--threads N` | worker threads (default: all cores) |
 | `--parallel-groups N` | groups in flight (default: auto) |
 | `--memory-limit 4G` | creation task memory budget (default: 60% of available RAM; not a hard RSS limit) |
-| `--fast` | prefer speed: use zlib for lossless residuals |
+| `--residual-codec zlib\|pxc\|auto` | residual compression codec, default `zlib`. See the comparison below. |
+| `--fast` | explicitly select zlib, overriding `--residual-codec` |
 | `--no-cluster` | disable thumbnail-based group splitting |
-| `--no-jxl` | disable JPEG XL repacking (writes format 1.2 archives) |
+| `--no-jxl` | disable JPEG XL repacking and the PNG lossless JXL fallback |
 | `--volumes --volume-size 4G` | split the archive |
 | `--ask-password` / `--password-file PATH` | encrypt the archive |
 | `--group-mode resolution\|regex\|natural` | how images are bucketed |
+
+### Residual codecs: creation time and archive size
+
+In a user-reported comparison on the same 52 images (579.76 MiB of input),
+both runs logged 51 delta entries and zero lossy deltas. Times come from the
+final creation summary.
+
+| Residual codec | Total creation time | Archive size | Share of input size |
+|---|---:|---:|---:|
+| PXC (previous configuration) | 398.16 s | 70.64 MiB | 12.18% |
+| zlib (new default) | 26.92 s | 107.58 MiB | 18.56% |
+
+For this collection, zlib took **93.2% less time** (about **14.8× as fast**) and
+added **36.94 MiB** (**52.3%** larger than PXC). Results vary with the input and machine.
+
+Use the default `zlib` for fast batch creation. If storage matters more, try
+`pxcs create -i "images" -o "images.pxcs" --residual-codec pxc`. Passing a folder
+directly reads `create.residual_codec` from `config.json`. When supplied, `--fast`
+selects zlib. The writer uses PXC for 16-bit residuals and in `natural` mode.
+
+Quantization depends on the quantization settings and input type. Both codecs
+preserve `q=0` residuals exactly.
+
+### Restore modes and verification coverage
+
+| Usage | Behavior |
+|---|---|
+| `extract` or `--restore auto` | Restore original bytes where available. Reconstructed JPEG/WebP pixels go to PNG or TIFF. Other losslessly writable formats retain their formats. |
+| `--restore original` | Require original bytes for every selected entry before writing. |
+| `--restore pixels` | Export reconstructed image samples as PNG or TIFF. `--lossless` is a compatibility alias. |
+| `--restore reencode` | Explicit lossy JPEG/WebP output with default encoder quality 95. Supplying `--quality` alone also selects this mode. |
+| `--restore legacy` | Select the 1.7 default extraction strategy. |
+
+Extraction checks collisions after choosing output extensions. Use
+`--on-conflict error/skip/rename`. Counts for create-time quantization and
+extraction-time lossy re-encoding appear separately.
+
+`verify --json` reports payload, reconstructed pixel hash, and original byte hash
+coverage per entry. `verify --level source` compares restored bytes to source
+SHA-256 recorded in the archive. Exit status is 0 on success, 1 on verification
+failure, or 3 for incomplete source-byte coverage without detected corruption.
+
+`create --preset pixel-lossless` disables quantization. `lossless` remains an
+alias. `--jpeg-pixel-lossless` preserves decoded JPEG samples in resolution and
+regex groups and selects among original JPEG, lossless JPEG XL repacking, and
+pixel payloads. Oversized or rejected PNG WebP keyframes try a pixel-lossless
+JPEG XL roundtrip, with source bytes as fallback. Multichannel 16-bit PNG files
+are stored as original bytes to preserve their sample depth.
 
 ## Format and specifications
 
@@ -167,9 +216,9 @@ Chinese versions of the specifications: [FORMAT.zh-CN.md](docs/FORMAT.zh-CN.md),
 for the raw `.pxc` codec stream (superseded by `.pxcs`); it stays in the tree so old files
 remain readable.
 
-Format versions: a reader accepts minors 0–6. Writes are `1.2` by default (`1.3` with
+Format versions: a reader accepts minors 0–7. Writes are `1.2` by default (`1.3` with
 encryption, `1.4` when `jpegxl` entries are present; `1.5` for cross-mode residual
-references and `1.6` when a zlib residual carries `entry.meta`), so an older reader can
+references `1.6` when a zlib residual carries `entry.meta`, and `1.7` for PNG lossless JXL keyframes), so an older reader can
 still open plain archives produced today.
 
 ## Correctness guarantees
@@ -206,3 +255,5 @@ MIT — see [LICENSE](LICENSE). Third-party components and their licenses are li
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 Module responsibilities and refactoring checks: [maintenance notes (Chinese)](docs/MAINTENANCE.zh-CN.md).
+
+For the 1.8 development grouping strategy and limitations, see [development notes (Chinese)](docs/GROUPING-1.8.zh-CN.md).

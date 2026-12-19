@@ -17,7 +17,7 @@
     "delta_quant_max": 16,
     "threads": 0,
     "parallel_groups": 0,
-    "residual_codec": "auto",
+    "residual_codec": "zlib",
     "key_ref_scope": "off",
     "key_ref_distance": 5.0,
     "key_ref_min_saving": 0.8,
@@ -27,7 +27,11 @@
     "volumes": false,
     "volume_size": 4294967296,
     "decode_raw": false,
-    "memory_limit_mb": 0
+    "memory_limit_mb": 0,
+    "similarity_method": "adaptive",
+    "similarity_size": 120,
+    "similarity_match": 0.5,
+    "similarity_tolerance": 3
   },
   "crypto": {
     "kdf": "auto",

@@ -144,7 +144,7 @@ class SkipOnUnreadableTests(unittest.TestCase):
         stats = extract_archive(archive, out, quiet=True)
         self.assertEqual(stats.failed, 0)
         extracted = sorted(p.name for p in out.iterdir())
-        self.assertEqual(extracted, ["a_p1.jpg", "a_p2.jpg"])
+        self.assertEqual(extracted, ["a_p1.jpg", "a_p2.png"])
 
 
 class CreateExitCodeTests(unittest.TestCase):

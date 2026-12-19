@@ -22,7 +22,9 @@ from ..codec import (
     thumbnail_score,
 )
 from ..container import ArchiveEntry, ArchiveWriter, compute_flags
-from ..format import CODEC_DUP, CODEC_PXC, CODEC_PXC_RESIDUAL, CODEC_WEBP_LOSSLESS, CODEC_RAW
+from .encoding import _pixel_keyframe
+from ..meta import encode_image_meta
+from ..format import CODEC_DUP, CODEC_PXC, CODEC_PXC_RESIDUAL, CODEC_JXL_LOSSLESS, CODEC_RAW
 from ..progress import ProgressDisplay
 from ..paths import SourceFile, collect_source_files
 
@@ -229,8 +231,10 @@ def create_natural_archive(output: Path, inputs: Iterable[str], opts: CreateOpti
                     entries.append(entry)
                     stats.dups += 1
                     if ref_entry.kind == "image":
+                        stats.image_dups += 1
                         stats.images += 1
                     else:
+                        stats.file_dups += 1
                         stats.files += 1
                     progress.detail(f"[DUP ] {rel} -> #{ref_id}")
                     continue
@@ -527,22 +531,13 @@ def create_natural_archive(output: Path, inputs: Iterable[str], opts: CreateOpti
                     )
                     continue
 
-                if (
-                    opts.keyframe_codec in {"auto", "webp"}
-                    and image.mode in {"RGB", "RGBA"}
-                    and src_format in _LOSSLESS_FORMATS
-                ):
-                    payload = encode_webp_lossless(image, method=opts.webp_method)
-                    keyframe_codec = CODEC_WEBP_LOSSLESS
-                else:
-                    payload = encode_keyframe(image, opts.tile_size, threads=threads)
-                    keyframe_codec = CODEC_PXC
-                # 像素模式比源文件还大时，允许回退到原始字节（仍可作为后续参考）。
-                if (
+                payload, keyframe_codec = _pixel_keyframe(
+                    image, opts, src_size, threads=threads
+                )
+                if payload is None or (
                     opts.algorithm == "auto"
                     and src_format in _LOSSLESS_FORMATS
-                    and src_size > 0
-                    and len(payload) >= src_size * 1.02
+                    and src_size > 0 and len(payload) >= src_size * 1.02
                 ):
                     if raw_bytes is None:
                         raw_bytes = src_path.read_bytes()
@@ -591,6 +586,7 @@ def create_natural_archive(output: Path, inputs: Iterable[str], opts: CreateOpti
                     image=image,
                     ext=_source_ext(src_path),
                     constant_alpha=image.constant_alpha,
+                    meta=encode_image_meta(image) if keyframe_codec == CODEC_JXL_LOSSLESS else None,
                     reason=fallback_reason or ("first" if last_pixel is None else "keyframe"),
                 )
                 entries.append(entry)

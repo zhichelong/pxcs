@@ -3,7 +3,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Optional
-from .format import DEFAULT_KEYFRAME_INTERVAL, DEFAULT_TILE_SIZE, DEFAULT_ZLIB_LEVEL
+from .format import (
+    DEFAULT_KEYFRAME_INTERVAL,
+    DEFAULT_RESIDUAL_CODEC,
+    DEFAULT_TILE_SIZE,
+    DEFAULT_ZLIB_LEVEL,
+)
 from .paths import SourceFile
 
 
@@ -15,7 +20,7 @@ class CreateOptions:
     zlib_level: int = DEFAULT_ZLIB_LEVEL
     keyframe_interval: int = DEFAULT_KEYFRAME_INTERVAL
     reference: str = "auto"  # auto | chain | anchor | none
-    keyframe_codec: str = "auto"  # auto | pxc | webp
+    keyframe_codec: str = "auto"  # auto | pxc | webp | jxl
     webp_method: int = 4  # 0..6
     search_window: int = 24
     threads: int = 0  # 0=用满所有核心
@@ -38,6 +43,7 @@ class CreateOptions:
     delta_quant_max: int = 16
     # 显式量化档位（--quant-list）；非空时覆盖 delta_quant/delta_quant_max。
     quant_list: tuple[int, ...] = ()
+    jpeg_pixel_lossless: bool = False  # JPEG differences use q=0 only
     # 跨组 key 引用：新组的 key 如果和已写入的 key 足够像，就写成它的差分。
     # folder=只和同目录比（默认）；resolution=同分辨率跨目录；off=关闭。
     key_ref_scope: str = "off"
@@ -48,11 +54,17 @@ class CreateOptions:
     report_quality: bool = False
     # 量化残差中 128（零差分）比例低于该值时，直接回退 raw，避免 zlib 处理高熵数据。
     residual_min_zero_fraction: float = 0.40
-    # auto=量化残差用 zlib（快），无损残差用 PXC；zlib/pxc 可强制。
-    residual_codec: str = "auto"
-    # 同一分辨率的大组按缩略图再按内容切分（每个子簇一个 key）。
+    # 8-bit 残差默认用 zlib。auto 保留按量化档选择的旧策略。
+    residual_codec: str = DEFAULT_RESIDUAL_CODEC
+    # 同一分辨率的大组按内容切分（每个子簇一个 key）。
     # 关掉就是旧行为：整组只对着首图做差分。
     cluster_similar: bool = True
+    # adaptive uses proportional descriptors and multiple cluster representatives;
+    # legacy preserves the 1.7 fixed 32x32 / first-representative decisions.
+    similarity_method: str = "adaptive"
+    similarity_size: int = 120
+    similarity_match: float = 0.5
+    similarity_tolerance: int = 3
     # 组内参考树的最大深度。0=按编码类别自动（有损 6 / 无损 8）。
     # 调小可以缩短解码链（提取单张更快），调大可以继续压缩（上限 255）。
     tree_depth: int = 0
@@ -91,6 +103,8 @@ class CreateStats:
     deltas: int = 0
     raw_images: int = 0
     dups: int = 0
+    image_dups: int = 0
+    file_dups: int = 0
     fallbacks: int = 0
     original_bytes: int = 0
     archive_bytes: int = 0
@@ -125,6 +139,19 @@ class ExtractStats:
     bytes: int = 0
     peak_rss_bytes: int = 0
     errors: list[str] = field(default_factory=list)
+    originals: int = 0
+    pixels: int = 0
+    reencoded: int = 0
+    archive_lossy: int = 0
+
+
+@dataclass
+class EntryVerification:
+    path: str
+    payload: str = "not_requested"
+    pixels: str = "not_requested"
+    original: str = "not_requested"
+    error: str = ""
 
 
 @dataclass
@@ -133,6 +160,10 @@ class VerifyStats:
     failed: int = 0
     peak_rss_bytes: int = 0
     errors: list[str] = field(default_factory=list)
+    structure_verified: bool = False
+    archive_lossy: int = 0
+    entries: list[EntryVerification] = field(default_factory=list)
+    coverage: dict[str, dict[str, int]] = field(default_factory=dict)
 
 
 @dataclass

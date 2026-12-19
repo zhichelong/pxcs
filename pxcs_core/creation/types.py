@@ -57,7 +57,7 @@ class _GroupState:
     depths: list[int] = field(default_factory=list)
     # 成员下标 -> 已写条目的 id，供后续成员写 ref 时查父条目。
     entry_of_member: dict[int, int] = field(default_factory=dict)
-    # 聚类阶段算好的 32x32 缩略图，用来规划参考树，避免重复解码。
+    # 聚类阶段算好的缩略图（legacy 32x32 / adaptive 等比例），用来规划参考树，避免重复解码。
     thumbs: list[Optional[np.ndarray]] = field(default_factory=list)
     # 有子节点的成员要保留重建像素，供下一层差分当参考。
     has_children: dict[int, bool] = field(default_factory=dict)

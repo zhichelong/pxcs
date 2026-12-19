@@ -11,16 +11,16 @@ from typing import Iterable, Optional
 from pxc_core.errors import PxcError
 from pxc_core.i18n import t
 from pxc_core.image_io import ImageData, save_image, verify_saved_image
-from pxc_core.utils import atomic_write_bytes, crc32, human_size, sha256_bytes
+from pxc_core.utils import atomic_write_bytes, human_size
 from .container import ArchiveEntry, ArchiveReader, PxcsFormatError
-from .format import CODEC_DUP, CODEC_RAW, CODEC_JPEGXL
 from .paths import safe_join
 
 from .models import ExtractStats
-from .restore import _ImageResolver, _original_bytes, _raw_payload_for_image
+from .restore import _ImageResolver, _byte_source, _original_bytes
 
 
 _EXTRACT_PARALLEL_MIN = 32
+RESTORE_MODES = ("auto", "original", "pixels", "reencode", "legacy")
 
 
 def default_output_dir(archive: Path) -> Path:
@@ -33,7 +33,10 @@ def default_output_dir(archive: Path) -> Path:
 
 
 def _format_supports(image: ImageData, fmt: str) -> bool:
-    mode = image.mode
+    return _mode_supports(image.mode, fmt)
+
+
+def _mode_supports(mode: str, fmt: str) -> bool:
     if fmt == "JPEG":
         return mode in {"L", "RGB", "CMYK"}
     if fmt == "WEBP":
@@ -110,7 +113,7 @@ def _atomic_save_image(
     try:
         save_image(image, tmp, format_name, quality=quality)
         fmt = format_name.upper()
-        if fmt in {"PNG", "BMP", "TIFF", "GIF"} and quality is None:
+        if fmt in {"PNG", "BMP", "TIFF", "GIF", "WEBP"} and quality is None:
             # PNG/TIFF/BMP/GIF 必须像素无损；WebP lossless 也检查。
             verify_saved_image(tmp, image)
         os.replace(tmp, target)
@@ -131,23 +134,48 @@ def _match_names(path: str, patterns: Optional[Iterable[str]]) -> bool:
 
 
 def _extract_file(
-    reader: ArchiveReader,
-    entry: ArchiveEntry,
-    target: Path,
-    overwrite: bool,
+    reader: ArchiveReader, entry: ArchiveEntry, target: Path, overwrite: bool,
 ) -> bool:
     if target.exists() and not overwrite:
         return False
-    raw = _original_bytes(reader, entry)
-    if len(raw) != entry.size:
-        raise PxcsFormatError(t("archive.file_length", path=entry.path))
-    if entry.raw_crc32 and crc32(raw) != entry.raw_crc32:
-        raise PxcsFormatError(t("archive.file_crc", path=entry.path))
-    if entry.source_sha256 and sha256_bytes(raw).hex() != entry.source_sha256:
-        raise PxcsFormatError(t("archive.file_sha", path=entry.path))
-    atomic_write_bytes(target, raw)
+    atomic_write_bytes(target, _original_bytes(reader, entry))
     _safe_set_mtime(target, entry.mtime_ns)
     return True
+
+
+def _restore_mode(restore: Optional[str], quality: Optional[int], lossless: bool) -> str:
+    if lossless and (restore is not None or quality is not None):
+        raise PxcsFormatError(t("extract.restore_conflict"))
+    # A legacy --quality invocation is an explicit request to re-encode.
+    mode = restore or ("pixels" if lossless else "reencode" if quality is not None else "auto")
+    if mode not in RESTORE_MODES or (quality is not None and mode != "reencode"):
+        raise PxcsFormatError(t("extract.restore_conflict"))
+    if quality is not None and not 1 <= quality <= 100:
+        raise PxcsFormatError(t("cli.quality_range"))
+    return mode
+
+
+def _pixel_format(entry: ArchiveEntry) -> str:
+    return "TIFF" if entry.mode in {"CMYK", "I", "F", "I;16B", "I;16L"} else "PNG"
+
+
+def _output_format(reader: ArchiveReader, entry: ArchiveEntry, mode: str) -> Optional[str]:
+    """Return the planned output codec. None means exact original bytes."""
+    if entry.kind != "image":
+        return None
+    if mode == "pixels":
+        return _pixel_format(entry)
+    original_format = _choose_format(entry)
+    supports_mode = not entry.mode or _mode_supports(entry.mode, original_format)
+    if mode == "reencode" and supports_mode and original_format in {"JPEG", "WEBP"}:
+        return original_format
+    if _byte_source(reader, entry) is not None:
+        return None
+    if mode == "original":
+        raise PxcsFormatError(t("archive.no_original_bytes", path=entry.path, codec=entry.codec))
+    if supports_mode and (mode == "legacy" or original_format in {"BMP", "GIF", "PNG", "TIFF"}):
+        return original_format
+    return _pixel_format(entry)
 
 
 def _extract_image(
@@ -158,48 +186,23 @@ def _extract_image(
     overwrite: bool,
     quality: Optional[int],
     lossless: bool = False,
+    *,
+    format_name: Optional[str] = None,
+    planned: bool = False,
 ) -> bool:
     if target.exists() and not overwrite:
         return False
-    if lossless:
-        # 强制输出像素无损格式：JPEG/WebP 解码后写 PNG/TIFF，
-        # 不保留原始字节，但保证像素与归档内部重建一致。
-        image = resolver.get(entry.id)
-        if entry.pixel_sha256 and image.pixel_hash.hex() != entry.pixel_sha256:
-            raise PxcsFormatError(t("archive.image_pixel_hash", path=entry.path))
-        fmt = "TIFF" if image.mode in {"CMYK", "I", "F"} else "PNG"
-        if not _atomic_save_image(image, target, fmt, None, overwrite):
-            return False
-        _safe_set_mtime(target, entry.mtime_ns)
-        return True
-    fmt = _choose_format(entry)
-    use_quality = quality is not None and fmt in {"JPEG", "WEBP"}
-
-    # 原始 JPEG/WebP 在未要求重编码时直接落盘，保持字节和元数据。
-    if entry.codec in {CODEC_RAW, CODEC_JPEGXL, CODEC_DUP} and not use_quality:
-        try:
-            payload = _raw_payload_for_image(reader, entry)
-        except PxcsFormatError:
-            payload = None
-        if payload is not None:
-            if len(payload) != entry.size:
-                raise PxcsFormatError(t("archive.raw_image_length", path=entry.path))
-            if entry.source_sha256 and sha256_bytes(payload).hex() != entry.source_sha256:
-                raise PxcsFormatError(t("archive.raw_image_sha", path=entry.path))
-            atomic_write_bytes(target, payload)
-            _safe_set_mtime(target, entry.mtime_ns)
-            return True
-
+    if not planned:
+        format_name = _output_format(reader, entry, _restore_mode(None, quality, lossless))
+    if format_name is None:
+        return _extract_file(reader, entry, target, overwrite)
     image = resolver.get(entry.id)
     if entry.pixel_sha256 and image.pixel_hash.hex() != entry.pixel_sha256:
         raise PxcsFormatError(t("archive.image_pixel_hash", path=entry.path))
-    fmt = _choose_format(entry, image)
-    use_quality = quality is not None and fmt in {"JPEG", "WEBP"}
-    # 有损差分/JPEG 重编码的提示在 extract_archive 里汇总一次，
-    # 避免 1000+ 张差分图刷屏。
-    if not _atomic_save_image(
-        image, target, fmt, quality if use_quality else None, overwrite
-    ):
+    if not _format_supports(image, format_name):
+        raise PxcsFormatError(t("extract.output_mode", path=entry.path, format=format_name))
+    output_quality = quality if format_name in {"JPEG", "WEBP"} else None
+    if not _atomic_save_image(image, target, format_name, output_quality, overwrite):
         return False
     _safe_set_mtime(target, entry.mtime_ns)
     return True
@@ -222,13 +225,27 @@ def _print_progress(done: int, total: int) -> None:
         print(line)
 
 
-def _planned_target(entry: ArchiveEntry, output_dir: Path, lossless: bool) -> Path:
-    """一个条目最终会写到哪个路径；提取前后的路径计算只能走这里。"""
-    target = safe_join(output_dir, entry.path)
-    if entry.kind == "image" and lossless:
-        fmt = "TIFF" if entry.mode in {"CMYK", "I", "F"} else "PNG"
-        target = target.with_suffix(".tif" if fmt == "TIFF" else ".png")
-    return target
+_OUTPUT_SUFFIXES = {
+    "JPEG": (".jpg", ".jpeg"), "WEBP": (".webp",), "PNG": (".png",),
+    "TIFF": (".tif", ".tiff"), "BMP": (".bmp",), "GIF": (".gif",),
+}
+
+
+def _planned_target(
+    entry: ArchiveEntry, output_dir: Path, lossless: bool,
+    *, format_name: Optional[str] = None,
+) -> Path:
+    """Choose the extension before resolving the final filesystem path."""
+    from .paths import normalize_rel_path
+
+    rel = Path(normalize_rel_path(entry.path))
+    if lossless and entry.kind == "image":
+        format_name = _pixel_format(entry)
+    if format_name is not None:
+        suffixes = _OUTPUT_SUFFIXES[format_name]
+        if rel.suffix.lower() not in suffixes:
+            rel = rel.with_suffix(suffixes[0])
+    return safe_join(output_dir, rel.as_posix())
 
 
 def plan_extraction(
@@ -237,6 +254,7 @@ def plan_extraction(
     *,
     lossless: bool,
     on_conflict: str = "error",
+    formats: Optional[dict[int, Optional[str]]] = None,
 ) -> tuple[dict[int, Path], list[ArchiveEntry]]:
     """预先算出所有输出路径，返回 (entry_id -> target, 需要跳过的条目)。
 
@@ -265,52 +283,48 @@ def plan_extraction(
     def key_of(path: Path) -> str:
         return os.path.normcase(os.path.abspath(str(path)))
 
+    planned_targets = {
+        entry.id: _planned_target(
+            entry, output_dir, lossless, format_name=formats[entry.id] if formats else None
+        )
+        for entry in entries
+    }
+    reserved = {key_of(path) for path in planned_targets.values()}
     for entry in entries:
-        target = _planned_target(entry, output_dir, lossless)
+        target = planned_targets[entry.id]
         key = key_of(target)
-        if key == output_key or key.startswith(output_key + os.sep) is False:
+        if key == output_key or not key.startswith(output_key.rstrip(os.sep) + os.sep):
             raise PxcsFormatError(t("paths.escape", value=repr(entry.path)))
         first = used.get(key)
         if first is not None:
             if on_conflict == "error":
                 raise PxcsFormatError(
-                    t(
-                        "extract.target_conflict",
-                        first=first.path,
-                        second=entry.path,
-                        target=str(target),
-                    )
+                    t("extract.target_conflict", first=first.path, second=entry.path, target=str(target))
                 )
             if on_conflict == "skip":
                 skipped.append(entry)
                 continue
-            # rename：找第一个没被占用的 "name (N).ext"
             number = 2
             while True:
-                candidate = target.with_name(
-                    f"{target.stem} ({number}){target.suffix}"
-                )
+                candidate = target.with_name(f"{target.stem} ({number}){target.suffix}").resolve()
                 candidate_key = key_of(candidate)
-                if candidate_key not in used:
-                    target = candidate
-                    key = candidate_key
+                if (
+                    output_dir in candidate.parents and not candidate.exists()
+                    and candidate_key not in used and candidate_key not in reserved
+                ):
+                    target, key = candidate, candidate_key
                     break
                 number += 1
         used[key] = entry
         targets[entry.id] = target
 
-    # 文件/目录前缀冲突：某条目的输出文件恰好是另一条的父目录。
-    file_keys = set(used)
+    # Check planned file/directory prefix conflicts before writing.
     for key, entry in used.items():
         parent = os.path.dirname(key)
-        while parent and len(parent) > len(output_key):
-            if parent in file_keys:
+        while parent and parent != output_key and len(parent) > len(output_key):
+            if parent in used:
                 raise PxcsFormatError(
-                    t(
-                        "extract.target_prefix",
-                        first=used[parent].path,
-                        second=entry.path,
-                    )
+                    t("extract.target_prefix", first=used[parent].path, second=entry.path)
                 )
             parent = os.path.dirname(parent)
     return targets, skipped
@@ -318,56 +332,64 @@ def plan_extraction(
 
 def _extract_one(
     reader: ArchiveReader,
-    resolver: "_ImageResolver",
+    resolver: _ImageResolver,
     entry: ArchiveEntry,
     target: Path,
     overwrite: bool,
     quality: Optional[int],
     lossless: bool,
+    *,
+    format_name: Optional[str] = None,
+    planned: bool = False,
 ) -> bool:
-    """提取单个条目，返回是否真的写了盘（False = 目标已存在被跳过）。"""
     if entry.kind == "image":
         return _extract_image(
-            reader, resolver, entry, target, overwrite, quality, lossless=lossless
+            reader, resolver, entry, target, overwrite, quality, lossless,
+            format_name=format_name, planned=planned,
         )
     return _extract_file(reader, entry, target, overwrite)
 
 
 def _extract_range(
-    archive: Path,
-    password: Optional[str],
-    entry_ids: list[int],
+    reader: ArchiveReader,
+    entries: list[ArchiveEntry],
     targets: dict[int, Path],
+    formats: dict[int, Optional[str]],
     overwrite: bool,
     quality: Optional[int],
-    lossless: bool,
-) -> tuple[int, int, int, list[str], int]:
-    """提取一段条目，返回 (成功, 跳过, 失败, 错误, 字节数)。"""
-    extracted = skipped = failed = 0
-    total_bytes = 0
-    errors: list[str] = []
-    with ArchiveReader(archive, password=password) as reader:
-        resolver = _ImageResolver(reader)
-        for entry_id in entry_ids:
-            entry = reader.get_entry(entry_id)
-            try:
-                if _extract_one(
-                    reader,
-                    resolver,
-                    entry,
-                    targets[entry_id],
-                    overwrite,
-                    quality,
-                    lossless,
-                ):
-                    extracted += 1
-                    total_bytes += entry.size
+    verbose: bool = False,
+    progress: bool = False,
+) -> ExtractStats:
+    stats = ExtractStats()
+    resolver = _ImageResolver(reader)
+    for index, entry in enumerate(entries, 1):
+        fmt = formats[entry.id]
+        try:
+            if _extract_one(
+                reader, resolver, entry, targets[entry.id], overwrite, quality,
+                False, format_name=fmt, planned=True,
+            ):
+                stats.extracted += 1
+                stats.bytes += entry.size
+                stats.archive_lossy += int(entry.lossy)
+                if fmt is None:
+                    stats.originals += 1
+                elif fmt == "JPEG" or (fmt == "WEBP" and quality is not None):
+                    stats.reencoded += 1
                 else:
-                    skipped += 1
-            except (PxcError, OSError, ValueError) as exc:
-                failed += 1
-                errors.append(f"{entry.path}: {exc}")
-    return extracted, skipped, failed, errors, total_bytes
+                    stats.pixels += 1
+                if verbose:
+                    print(f"[OK  ] {entry.path}")
+            else:
+                stats.skipped += 1
+                if verbose:
+                    print(t("extract.skip_existing", path=entry.path))
+        except (PxcError, OSError, ValueError, MemoryError) as exc:
+            stats.failed += 1
+            stats.errors.append(f"{entry.path}: {exc}")
+        if progress:
+            _print_progress(index, len(entries))
+    return stats
 
 
 def extract_archive(
@@ -378,133 +400,74 @@ def extract_archive(
     overwrite: bool = False,
     quality: Optional[int] = None,
     lossless: bool = False,
+    restore: Optional[str] = None,
     verbose: bool = False,
     quiet: bool = False,
     password: Optional[str] = None,
     threads: int = 0,
     on_conflict: str = "error",
 ) -> ExtractStats:
-    from .limits import resolve_threads
+    from .limits import peak_rss_bytes, resolve_threads
 
+    mode = _restore_mode(restore, quality, lossless)
+    if mode == "reencode" and quality is None:
+        quality = 95
     workers = resolve_threads(threads)
-    stats = ExtractStats()
-    output_dir.mkdir(parents=True, exist_ok=True)
     with ArchiveReader(archive, password=password) as reader:
-        selected = [e for e in reader.entries if _match_names(e.path, names)]
-        encrypted = reader.is_encrypted
+        selected = [entry for entry in reader.entries if _match_names(entry.path, names)]
         if not selected:
             raise PxcsFormatError(t("extract.no_match"))
-        # 输出路径在动盘之前全部算好：后缀转换/文件目录前缀冲突都在这里暴露。
+        formats = {entry.id: _output_format(reader, entry, mode) for entry in selected}
         targets, conflict_skipped = plan_extraction(
-            selected, output_dir, lossless=lossless, on_conflict=on_conflict
+            selected, output_dir, lossless=False, on_conflict=on_conflict, formats=formats
         )
-        if conflict_skipped:
-            skipped_ids = {e.id for e in conflict_skipped}
-            stats.skipped += len(conflict_skipped)
-            selected = [e for e in selected if e.id not in skipped_ids]
-            if not quiet:
-                for entry in conflict_skipped:
-                    print(t("extract.skip_conflict", path=entry.path))
+        selected = [entry for entry in selected if entry.id in targets]
         if not selected:
             raise PxcsFormatError(t("extract.no_match"))
         if not quiet:
-            lossy_count = sum(1 for e in selected if e.lossy)
-            print(
-                t("extract.info", count=len(selected), output=output_dir)
-                + (
-                    t("extract.quality_suffix", quality=quality)
-                    if quality is not None
-                    else ""
-                )
-            )
-            if lossy_count:
-                print(t("extract.lossy_warning", count=lossy_count))
-
-        # verbose 要逐条打印，走并行会串行化输出，所以那种情况保持顺序。
-        parallel = (
-            workers > 1
-            and len(selected) >= _EXTRACT_PARALLEL_MIN
-            and not encrypted
-            and not verbose
-        )
+            print(t("extract.info", count=len(selected), output=output_dir))
+            for entry in conflict_skipped:
+                print(t("extract.skip_conflict", path=entry.path))
+        parallel = workers > 1 and len(selected) >= _EXTRACT_PARALLEL_MIN and not verbose and not reader.is_encrypted
         if parallel:
             chunk = (len(selected) + workers - 1) // workers
-            slices = [
-                [e.id for e in selected[start:start + chunk]]
-                for start in range(0, len(selected), chunk)
-            ]
-            done = 0
+            slices = [selected[start:start + chunk] for start in range(0, len(selected), chunk)]
+            stats = ExtractStats()
             with cf.ThreadPoolExecutor(max_workers=len(slices)) as pool:
                 futures = [
-                    pool.submit(
-                        _extract_range,
-                        archive,
-                        password,
-                        ids,
-                        targets,
-                        overwrite,
-                        quality,
-                        lossless,
-                    )
-                    for ids in slices
+                    pool.submit(_extract_range, reader, entries, targets, formats, overwrite, quality)
+                    for entries in slices
                 ]
+                done = 0
                 for future in cf.as_completed(futures):
-                    extracted, skipped, failed, errors, total_bytes = future.result()
-                    stats.extracted += extracted
-                    stats.skipped += skipped
-                    stats.failed += failed
-                    stats.bytes += total_bytes
-                    stats.errors.extend(errors)
-                    done += extracted + skipped + failed
+                    result = future.result()
+                    stats.errors.extend(result.errors)
+                    for field in ("extracted", "skipped", "failed", "bytes", "archive_lossy",
+                                  "originals", "pixels", "reencoded"):
+                        setattr(stats, field, getattr(stats, field) + getattr(result, field))
+                    done += result.extracted + result.skipped + result.failed
                     if not quiet:
                         _print_progress(done, len(selected))
-            for message in stats.errors:
-                print(f"[FAIL] {message}")
-            if not quiet and sys.stdout.isatty():
-                sys.stdout.write("\n")
-                sys.stdout.flush()
         else:
-            resolver = _ImageResolver(reader)
-            for index, entry in enumerate(selected, 1):
-                try:
-                    if _extract_one(
-                        reader,
-                        resolver,
-                        entry,
-                        targets[entry.id],
-                        overwrite,
-                        quality,
-                        lossless,
-                    ):
-                        stats.extracted += 1
-                        stats.bytes += entry.size
-                        if verbose and not quiet:
-                            print(f"[OK  ] {entry.path}")
-                    else:
-                        stats.skipped += 1
-                        if verbose and not quiet:
-                            print(t("extract.skip_existing", path=entry.path))
-                except (PxcError, OSError, ValueError) as exc:
-                    stats.failed += 1
-                    stats.errors.append(f"{entry.path}: {exc}")
-                    print(f"[FAIL] {entry.path}: {exc}")
-                if not quiet and not verbose:
-                    _print_progress(index, len(selected))
-            if not quiet and not verbose and sys.stdout.isatty():
-                sys.stdout.write("\n")
-                sys.stdout.flush()
-
-    if not quiet:
-        print(
-            t(
-                "extract.done",
-                extracted=stats.extracted,
-                skipped=stats.skipped,
-                failed=stats.failed,
-                size=human_size(stats.bytes),
+            stats = _extract_range(
+                reader, selected, targets, formats, overwrite, quality,
+                verbose=verbose and not quiet, progress=not quiet and not verbose,
             )
-        )
-    from .limits import peak_rss_bytes
+        stats.skipped += len(conflict_skipped)
 
+    if not quiet and sys.stdout.isatty() and not verbose:
+        sys.stdout.write("\n")
+        sys.stdout.flush()
+    for message in stats.errors:
+        print(f"[FAIL] {message}")
+    if not quiet:
+        print(t(
+            "extract.done", extracted=stats.extracted, skipped=stats.skipped,
+            failed=stats.failed, size=human_size(stats.bytes),
+        ))
+        print(t(
+            "extract.coverage", originals=stats.originals, pixels=stats.pixels,
+            archive_lossy=stats.archive_lossy, reencoded=stats.reencoded,
+        ))
     stats.peak_rss_bytes = peak_rss_bytes()
     return stats

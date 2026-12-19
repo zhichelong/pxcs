@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import sys
 from pathlib import Path
 from typing import Any
 
 from pxc_core.i18n import t
+from .format import DEFAULT_RESIDUAL_CODEC
 
 
 DEFAULT_SETTINGS: dict[str, Any] = {
@@ -29,12 +31,16 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     },
     "create": {
         "group_mode": "resolution",
+        "similarity_method": "adaptive",
+        "similarity_size": 120,
+        "similarity_match": 0.5,
+        "similarity_tolerance": 3,
         "group_regex": r"\d+_p",
         "group_regex_fallback": "resolution",
         "delta_quant": 12,
         "delta_quant_max": 16,
         "residual_min_zero_fraction": 0.40,
-        "residual_codec": "auto",
+        "residual_codec": DEFAULT_RESIDUAL_CODEC,
         # 跨组 key 引用：folder=只和同目录的 key 比（默认）；resolution=同分辨率跨目录；off=关闭
         "key_ref_scope": "off",
         "key_ref_distance": 5.0,
@@ -113,13 +119,28 @@ def load_settings() -> dict[str, Any]:
     except (TypeError, ValueError):
         progress["refresh_seconds"] = 0.2
     create = data.setdefault("create", {})
+    if create.get("similarity_method") not in {"adaptive", "legacy"}:
+        create["similarity_method"] = "adaptive"
+    for key, default, low, high in (
+        ("similarity_size", 120, 32, 256),
+        ("similarity_tolerance", 3, 0, 32),
+    ):
+        try:
+            create[key] = max(low, min(high, int(create.get(key, default))))
+        except (TypeError, ValueError):
+            create[key] = default
+    try:
+        value = float(create.get("similarity_match", 0.5))
+        create["similarity_match"] = value if math.isfinite(value) and 0 < value <= 1 else 0.5
+    except (TypeError, ValueError):
+        create["similarity_match"] = 0.5
     if create.get("group_mode") not in {"resolution", "regex", "natural"}:
         create["group_mode"] = "resolution"
     create["group_regex"] = str(create.get("group_regex", r"\d+_p"))
     if create.get("group_regex_fallback") not in {"resolution", "singleton", "error"}:
         create["group_regex_fallback"] = "resolution"
     if create.get("residual_codec") not in {"auto", "zlib", "pxc"}:
-        create["residual_codec"] = "auto"
+        create["residual_codec"] = DEFAULT_RESIDUAL_CODEC
     if create.get("key_ref_scope") not in {"folder", "resolution", "off"}:
         create["key_ref_scope"] = "off"
     for key, default, lo, hi in (
@@ -149,6 +170,7 @@ def load_settings() -> dict[str, Any]:
         create["residual_min_zero_fraction"] = 0.40
     data["language"] = str(data.get("language", "chinese_simp")).strip() or "chinese_simp"
     create["decode_raw"] = bool(create.get("decode_raw", False))
+    create["jpeg_pixel_lossless"] = bool(create.get("jpeg_pixel_lossless", False))
     create["volumes"] = bool(create.get("volumes", False))
     try:
         create["volume_size"] = max(1024, int(create.get("volume_size", 4 * 1024 ** 3)))

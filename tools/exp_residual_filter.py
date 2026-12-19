@@ -138,7 +138,7 @@ def main(argv: list[str] | None = None) -> int:
         for idx, img in enumerate(images[1:], start=1):
             if img.data.shape != key.data.shape or img.mode != key.mode:
                 continue
-            residual = quantize_residual(make_residual(key, img), args.quant)
+            residual = quantize_residual(make_residual(key, img), args.quant, reference=key)
             residual = center_residual(residual)
             data = residual.data
             base6 = len(zlib.compress(data.tobytes(), 6))

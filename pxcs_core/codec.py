@@ -100,8 +100,11 @@ def decode_keyframe(payload: bytes) -> ImageData:
     return decode_image_data(pxc)
 
 
-def make_residual(ref: ImageData, current: ImageData) -> ImageData:
-    """生成可逆的残差 ImageData；元数据跟随 current。"""
+def make_residual(
+    ref: ImageData, current: ImageData, *,
+    quant: int = 0, centered: bool = False, hash_pixels: bool = True,
+) -> ImageData:
+    """Encode differences, retaining the target metadata and channel layout."""
     if ref.mode != current.mode:
         raise PxcsImageError(
             t("codec.mode_mismatch", ref=ref.mode, current=current.mode)
@@ -113,9 +116,23 @@ def make_residual(ref: ImageData, current: ImageData) -> ImageData:
 
     mod = delta_modulus(current.mode, current.data.dtype)
     if current.mode == "1":
+        if quant > 0:
+            raise ValueError("quantized residuals require 8-bit sample modes")
         diff = np.bitwise_xor(current.data, ref.data)
     elif current.data.dtype == np.dtype(np.uint8):
-        diff = np.subtract(current.data, ref.data, dtype=np.uint8)
+        if quant > 0:
+            # Compute the true signed difference in slabs. Avoid constructing a
+            # modular frame and then re-reading it to recover signed differences.
+            diff = np.empty_like(current.data)
+            lut = _quant_lut(quant, centered)
+            for start in range(0, current.height, 256):
+                lines = slice(start, start + 256)
+                signed = np.subtract(current.data[lines], ref.data[lines], dtype=np.int16)
+                diff[lines] = lut[signed + 255]
+        else:
+            diff = np.subtract(current.data, ref.data, dtype=np.uint8)
+            if centered:
+                np.add(diff, 128, out=diff)
     elif current.data.dtype == np.dtype(np.uint16):
         diff = np.subtract(current.data, ref.data, dtype=np.uint16)
     else:
@@ -145,29 +162,28 @@ def make_residual(ref: ImageData, current: ImageData) -> ImageData:
         source_pixel_hash=None,
         pixel_hash=canonical_pixel_hash(
             current.mode, current.width, current.height, diff
-        ),
+        ) if hash_pixels else b"",
         constant_alpha=None,
     )
 
 
-def _quant_lut(quant: int) -> np.ndarray:
-    """把 mod-256 差分映射为“居中 + 量化”的 uint8 表示。
+def _quant_lut(quant: int, centered: bool = True) -> np.ndarray:
+    """Map true signed differences [-255,255] to residual bytes, index = d+255.
 
-    0 差分 -> 128；-1 -> 127；+1 -> 129。这样 JPEG 解码噪声
-    不会在 0/255 两侧跳变，PXC 的 tile/zlib 更容易压缩。
+    Quantize before reducing modulo 256. Treating the modular difference as a
+    signed byte aliases a -255 black/white change to +1 and can lose the entire
+    change. Truncating the true difference toward zero keeps each reconstructed
+    sample between its reference and target, with absolute error < quant.
     """
     q = max(1, int(quant))
-    values = np.empty(256, dtype=np.uint8)
-    for b in range(256):
-        signed = b if b < 128 else b - 256
-        quantized = (1 if signed >= 0 else -1) * (abs(signed) // q * q)
-        values[b] = (quantized + 128) & 0xFF
-    return values
+    signed = np.arange(-255, 256, dtype=np.int32)
+    quantized = np.sign(signed) * (np.abs(signed) // q * q)
+    return ((quantized + (128 if centered else 0)) & 255).astype(np.uint8)
 
 
 def center_residual(residual: ImageData) -> ImageData:
-    """无损地把差分平移到以 128 为中心；8-bit 模式专用。"""
-    if residual.data.dtype != np.dtype(np.uint8):
+    """Center byte differences. Binary XOR residuals must stay in {0, 1}."""
+    if residual.mode == "1" or residual.data.dtype != np.dtype(np.uint8):
         return residual
     data = residual.data
     if not data.flags.writeable:
@@ -183,24 +199,37 @@ def center_residual(residual: ImageData) -> ImageData:
     )
 
 
-def quantize_residual(residual: ImageData, quant: int) -> ImageData:
-    """有损量化“居中差分”；quant=0 时不改变像素。
+def quantize_residual(
+    residual: ImageData,
+    quant: int,
+    *,
+    reference: Optional[ImageData] = None,
+    centered: bool = True,
+) -> ImageData:
+    """Quantize true signed sample differences, writing residual bytes in slabs.
 
-    LUT 映射分块原地写回：``lut[data]`` 会先分配一整张同尺寸临时数组，
-    100 MP 的图就是 300 MB 的额外峰值。按 256 行一块处理，临时量只有一块。
+    The reference is required for q>0: a bare modular difference is ambiguous.
+    Recover the exact target sample before computing its signed difference.
+    No full-image int16 temporary is allocated. q=0 is unchanged.
     """
     if quant <= 0 or residual.data.dtype != np.dtype(np.uint8):
         return residual
-    lut = _quant_lut(quant)
+    if reference is None:
+        raise ValueError("quantized residuals require reference samples")
+    if reference.mode != residual.mode or reference.data.shape != residual.data.shape:
+        raise PxcsImageError(t("codec.shape_mismatch"))
+    if residual.mode == "1":
+        raise ValueError("quantized residuals require 8-bit sample modes")
+    lut = _quant_lut(quant, centered)
     data = residual.data
     if not data.flags.writeable:
         data = data.copy()
-    rows = 256
-    height = data.shape[0]
-    for start in range(0, height, rows):
-        slab = data[start:start + rows]
-        slab[...] = lut[slab]
-    data = np.ascontiguousarray(data)
+    for start in range(0, data.shape[0], 256):
+        slab = data[start:start + 256]
+        ref = reference.data[start:start + 256]
+        target = np.add(ref, slab, dtype=np.uint8)
+        signed = np.subtract(target, ref, dtype=np.int16)
+        slab[...] = lut[signed + 255]
     return replace(
         residual,
         data=data,
@@ -238,11 +267,7 @@ def encode_residual(
     quant: int = 0,
     centered: bool = False,
 ) -> bytes:
-    residual = make_residual(ref, current)
-    if quant > 0:
-        residual = quantize_residual(residual, quant)  # LUT 已包含居中
-    elif centered:
-        residual = center_residual(residual)
+    residual = make_residual(ref, current, quant=quant, centered=centered)
     return encode_keyframe(residual, tile_size, threads=threads)
 
 
@@ -270,11 +295,7 @@ def encode_residual_with_preview(
     这张近似图当参考——拿原始像素会让每一层的量化误差各自独立累加，
     解码结果与记录的哈希对不上。
     """
-    residual = make_residual(ref, current)
-    if quant > 0:
-        residual = quantize_residual(residual, quant)  # LUT 已包含居中
-    elif centered:
-        residual = center_residual(residual)
+    residual = make_residual(ref, current, quant=quant, centered=centered)
     payload = encode_keyframe(residual, tile_size, threads=threads)
 
     if quant <= 0:
@@ -309,20 +330,16 @@ def encode_zlib_residual(
     只支持 8-bit：``decode_zlib_residual`` 按 uint8 解码，16-bit 残差用这个
     编码器会写出"能创建、解不开"的归档。这里直接拒绝，让调用方回退 PXC。
     """
-    residual = make_residual(ref, current)
-    if residual.data.dtype != np.dtype(np.uint8):
-        raise PxcsImageError(
-            t("codec.zlib_dtype", dtype=str(residual.data.dtype))
-        )
-    if quant > 0:
-        residual = quantize_residual(residual, quant)
-    elif centered:
-        residual = center_residual(residual)
+    if current.data.dtype != np.dtype(np.uint8):
+        raise PxcsImageError(t("codec.zlib_dtype", dtype=str(current.data.dtype)))
+    residual = make_residual(
+        ref, current, quant=quant, centered=centered, hash_pixels=False
+    )
     if min_zero_fraction > 0 and quant > 0:
         # 残差太“密”时 zlib 会非常慢，而且体积往往大于源文件；
         # 直接拒绝，让调用方回退 raw。测试本数据：稀疏组零比例 0.8–0.99，
         # 内容差异大的组会低很多。
-        zero = float(np.mean(residual.data == 128))
+        zero = float(np.mean(residual.data == (128 if centered else 0)))
         if zero < float(min_zero_fraction):
             raise PxcsImageError(
                 t(
@@ -442,6 +459,7 @@ def load_raw_image(payload: bytes, entry: ArchiveEntry) -> ImageData:
         ),
         source_file_size=entry.size,
         source_format=entry.format or None,
+        compute_source_pixel_hash=False,
     )
 
 
