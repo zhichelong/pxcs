@@ -473,8 +473,7 @@ def _encode_delta_body(
                 )
             )
             if use_zlib:
-                # q>0 的残差大部分是 128，zlib 比 PXC tile 快一个数量级，
-                # 体积通常只大 20–40%，是 JPEG 差分更实用的默认路径。
+                # 直接压缩整张残差，适用于默认的 8 位快速路径。
                 payload, approx = encode_zlib_residual(
                     key_image,
                     image,

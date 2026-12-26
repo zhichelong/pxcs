@@ -125,6 +125,21 @@ class VolumeTests(unittest.TestCase):
         with ArchiveReader(archive) as reader:
             self.assertEqual(len(reader.entries), 5)
 
+    def test_single_volume_with_bracketed_name_passes_self_check(self) -> None:
+        archive = self.tmp / "[Fanbox] variants 2026.10.pxcs"
+        stats = create_archive(
+            archive, [str(self.src)], CreateOptions(quiet=True, volume_size=1024 * 1024)
+        )
+        self.assertEqual(stats.volumes, 1)
+        self.assertFalse(archive.exists())
+        first = volume_path(archive, 1)
+        self.assertTrue(first.is_file())
+        for path in (archive, first):
+            with self.subTest(path=path):
+                with ArchiveReader(path) as reader:
+                    self.assertEqual(reader.volume_paths, [first])
+                    self.assertEqual(len(reader.entries), 5)
+
     def test_default_output_dir_for_volume(self) -> None:
         self.assertEqual(
             default_output_dir(Path("a.pxcs.003")), Path("a")
@@ -194,11 +209,11 @@ class VolumeTests(unittest.TestCase):
             list_entries(archive)
 
     def test_stale_volume_cleanup_on_overwrite(self) -> None:
-        archive = self.tmp / "stale.pxcs"
+        archive = self.tmp / "[stale].pxcs"
         create_archive(
             archive, [str(self.src)], CreateOptions(quiet=True, volume_size=2048)
         )
-        count = len(list(self.tmp.glob("stale.pxcs.*")))
+        count = len(find_volume_set(archive))
         self.assertGreaterEqual(count, 3)
         stale = volume_path(archive, count + 2)
         stale.write_bytes(b"stale")

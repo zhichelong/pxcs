@@ -48,49 +48,37 @@ def med_predict(tile: np.ndarray) -> np.ndarray:
         elif c <= min(a,b): p = max(a,b)
         else: p = a + b - c
     """
-    if tile.ndim != 3:
+    return _predict_tile(tile.astype(np.int64, copy=False))
+
+
+def _med(left: np.ndarray, up: np.ndarray, upper_left: np.ndarray) -> np.ndarray:
+    return np.clip(left + up - upper_left, np.minimum(left, up), np.maximum(left, up))
+
+
+def _predict_tile(samples: np.ndarray) -> np.ndarray:
+    if samples.ndim != 3:
         raise ValueError("tile 必须是 (H,W,C)")
-    h, w, c = tile.shape
-    x = tile.astype(np.int64, copy=False)
-
-    a = np.zeros((h, w, c), dtype=np.int64)
-    b = np.zeros((h, w, c), dtype=np.int64)
-    cc = np.zeros((h, w, c), dtype=np.int64)
-    if w > 1:
-        a[:, 1:, :] = x[:, :-1, :]
-    if h > 1:
-        b[1:, :, :] = x[:-1, :, :]
-        if w > 1:
-            cc[1:, 1:, :] = x[:-1, :-1, :]
-
-    p = np.where(
-        cc >= np.maximum(a, b),
-        np.minimum(a, b),
-        np.where(cc <= np.minimum(a, b), np.maximum(a, b), a + b - cc),
-    )
-
-    # 边界 fallback，保证编解码完全一致
-    p[0, 0, :] = 0
-    if w > 1:
-        p[0, 1:, :] = x[0, :-1, :]
-    if h > 1:
-        p[1:, 0, :] = x[:-1, 0, :]
-    return p
+    pred = np.empty_like(samples)
+    pred[0, 0] = 0
+    pred[0, 1:] = samples[0, :-1]
+    pred[1:, 0] = samples[:-1, 0]
+    pred[1:, 1:] = _med(samples[1:, :-1], samples[:-1, 1:], samples[:-1, :-1])
+    return pred
 
 
 def encode_residuals(tile: np.ndarray) -> tuple[bytes, np.dtype]:
     """返回 zigzag 残差的字节串和所用存储 dtype。"""
-    if tile.dtype.kind == "f":
-        raise UnsupportedImageError("浮点图像不支持 PRED 模式")
-    x = tile.astype(np.int64, copy=False)
-    p = med_predict(x)
-    e = x - p
-    u = zigzag_encode(e)
     rdtype = residual_storage_dtype(tile.dtype)
-    limit = np.iinfo(rdtype).max
-    if u.size and int(u.max()) > limit:
-        raise UnsupportedImageError("残差超出存储类型范围")
-    return u.astype(rdtype).tobytes(), rdtype
+    # The wider signed type holds both the predictor's intermediate values
+    # and the zigzag code, even at the extremes of the input dtype.
+    working_dtype = np.dtype(f"i{rdtype.itemsize}")
+    samples = tile.astype(working_dtype)
+    pred = _predict_tile(samples)
+    np.subtract(samples, pred, out=samples)
+    np.left_shift(samples, 1, out=pred)
+    np.right_shift(samples, working_dtype.itemsize * 8 - 1, out=samples)
+    np.bitwise_xor(pred, samples, out=pred)
+    return pred.astype(rdtype, copy=False).tobytes(), rdtype
 
 
 def decode_residuals(
@@ -107,32 +95,26 @@ def decode_residuals(
             f"预测残差长度错误：期望 {expected}，实际 {len(raw)}"
         )
     u = np.frombuffer(raw, dtype=rdtype, count=h * w * c).reshape(h, w, c)
+    info = np.iinfo(sample_dtype)
+    if not u.size:
+        return np.empty(shape, dtype=sample_dtype)
+    if int(u.max()) > 2 * (info.max - info.min):
+        raise PxcCorruptionError("预测重建结果超出样本类型范围")
     e = zigzag_decode(u)
 
-    out = np.zeros((h, w, c), dtype=np.int64)
-    for y in range(h):
-        row = out[y]
-        prev = out[y - 1] if y > 0 else None
-        for x in range(w):
-            if y == 0 and x == 0:
-                pred = np.zeros(c, dtype=np.int64)
-            elif y == 0:
-                pred = row[x - 1]
-            elif x == 0:
-                pred = prev[x]
-            else:
-                a = row[x - 1]
-                b = prev[x]
-                cc = prev[x - 1]
-                pred = np.where(
-                    cc >= np.maximum(a, b),
-                    np.minimum(a, b),
-                    np.where(cc <= np.minimum(a, b), np.maximum(a, b), a + b - cc),
-                )
-            row[x] = pred + e[y, x]
+    out = np.empty(shape, dtype=np.int64)
+    np.cumsum(e[0], axis=0, out=out[0])
+    np.cumsum(e[:, 0], axis=0, out=out[:, 0])
+    # Left, up and upper-left are all on earlier diagonals. Process each
+    # diagonal in one NumPy operation instead of calling NumPy per pixel.
+    interior_rows = np.arange(1, h)
+    if h > 1 and w > 1:
+        for diagonal in range(2, h + w - 1):
+            rows = interior_rows[max(0, diagonal - w):diagonal - 1]
+            cols = diagonal - rows
+            pred = _med(out[rows, cols - 1], out[rows - 1, cols], out[rows - 1, cols - 1])
+            out[rows, cols] = pred + e[rows, cols]
 
-    # 检查结果是否在样本类型范围内，避免损坏文件造成静默溢出
-    info = np.iinfo(sample_dtype)
-    if out.size and (int(out.min()) < info.min or int(out.max()) > info.max):
+    if int(out.min()) < info.min or int(out.max()) > info.max:
         raise PxcCorruptionError("预测重建结果超出样本类型范围")
     return out.astype(sample_dtype)

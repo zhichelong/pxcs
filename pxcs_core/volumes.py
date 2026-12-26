@@ -18,6 +18,7 @@ import re
 import struct
 import uuid
 from dataclasses import dataclass
+from glob import escape
 from pathlib import Path
 from typing import BinaryIO, Optional
 
@@ -214,7 +215,7 @@ def find_volume_set(path: Path) -> Optional[list[Path]]:
 
     directory = base.parent
     found: dict[int, Path] = {}
-    for candidate in directory.glob(base.name + ".*"):
+    for candidate in directory.glob(escape(base.name) + ".*"):
         parsed = parse_volume_name(candidate.name)
         if parsed is None or parsed[0] != base.name:
             continue
@@ -663,7 +664,7 @@ class VolumeSink(ArchiveSink):
         if not self.overwrite:
             return
         directory = self.path.parent
-        for candidate in directory.glob(self.path.name + ".*"):
+        for candidate in directory.glob(escape(self.path.name) + ".*"):
             parsed = parse_volume_name(candidate.name)
             if parsed is None or parsed[0] != self.path.name:
                 continue

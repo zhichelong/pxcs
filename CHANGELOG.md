@@ -3,14 +3,25 @@
 Format minors 0-7 are all readable. This file records feature-level changes; the byte
 layout of each minor is specified in [docs/FORMAT.md](docs/FORMAT.md).
 
+## 1.9.0
+
+- Fix volume discovery and stale-volume cleanup for archive names containing brackets.
+- Speed up PXC encoding by returning proven solid blocks early, reducing
+  filter and predictor temporaries, and packing run records in batches.
+  On two PNG variant sets (253 images), creation took 222.24 s versus
+  646.64 s before (same payload bytes, eight workers).
+- Speed up decoding with batched run expansion, row filtering and diagonal
+  MED reconstruction. Existing PXC payloads remain compatible. Full verification
+  of the same 253 images took 117.09 s versus 173.04 s before.
+
 ## 1.8.0
 
 - Grouped creation defaults 8-bit residuals to zlib, for both quantized and
   unquantized deltas. PXC remains the 16-bit fallback and `auto` retains the
   earlier selection strategy. Quantization settings keep their existing meaning.
-  In one user-reported 52-image comparison, creation time dropped from 398.16 s
-  to 26.92 s while the archive grew from 70.64 MiB to 107.58 MiB. Both runs
-  recorded zero lossy deltas.
+  In a user-reported 52-image comparison from that release, creation took 398.16 s
+  with PXC versus 26.92 s with zlib. The archive grew from 70.64 MiB to 107.58 MiB.
+  Both runs recorded zero lossy deltas.
 
 - Default extraction restores original bytes where possible and writes reconstructed
   JPEG/WebP pixels losslessly. Add explicit restore modes, classify collisions

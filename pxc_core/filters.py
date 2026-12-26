@@ -63,19 +63,23 @@ def _paeth(left: np.ndarray, up: np.ndarray, ul: np.ndarray) -> np.ndarray:
 
 def filter_tile(tile: np.ndarray, filter_type: int) -> np.ndarray:
     """返回滤波后的样本数组，dtype 与输入相同。"""
-    if tile.dtype.kind not in ("u", "i"):
-        raise UnsupportedImageError("滤波模式只支持整数样本")
     mod = _modulus(tile.dtype)
+    if filter_type == FILTER_NONE:
+        return tile.copy()
+    if filter_type == FILTER_SUB:
+        out = np.empty_like(tile)
+        out[:, :1] = tile[:, :1]
+        np.subtract(tile[:, 1:], tile[:, :-1], out=out[:, 1:])
+        return out
+    if filter_type == FILTER_UP:
+        out = np.empty_like(tile)
+        out[:1] = tile[:1]
+        np.subtract(tile[1:], tile[:-1], out=out[1:])
+        return out
+
     x = tile.astype(np.int64)
     left, up, ul = _neighbors(x)
-
-    if filter_type == FILTER_NONE:
-        base = np.zeros_like(x)
-    elif filter_type == FILTER_SUB:
-        base = left
-    elif filter_type == FILTER_UP:
-        base = up
-    elif filter_type == FILTER_AVG:
+    if filter_type == FILTER_AVG:
         base = (left + up) // 2
     elif filter_type == FILTER_PAETH:
         base = _paeth(left, up, ul)
@@ -121,24 +125,11 @@ def unfilter_tile(filtered: np.ndarray, filter_type: int) -> np.ndarray:
     return out.astype(filtered.dtype)
 
 
-def _row_score(row: np.ndarray, mod: int) -> int:
-    """PNG 的启发式：把滤波值按有符号数解释，取绝对值之和。"""
-    v = row.astype(np.int64)
-    half = mod // 2
-    signed = np.where(v >= half, v - mod, v)
-    return int(np.abs(signed).sum())
-
-
-def _row_scores(block: np.ndarray, mod: int) -> np.ndarray:
-    """一次算出所有行的 score，返回 shape (h,)。
-
-    与逐行调 ``_row_score`` 等价：只是把 (h,w,c) 的求和改成 ``axis=(1,2)``。
-    整数加法可交换，逐行求和与整块求和结果完全相同。
-    """
-    v = block.astype(np.int64)
-    half = mod // 2
-    signed = np.where(v >= half, v - mod, v)
-    return np.abs(signed).sum(axis=(1, 2))
+def _row_scores(block: np.ndarray) -> np.ndarray:
+    """一次计算所有行的滤波分数。"""
+    # In the unsigned dtype, -x wraps to 2**bit - x. The smaller
+    # magnitude matches abs(signed(x)), including the signed minimum.
+    return np.minimum(block, -block).sum(axis=(1, 2), dtype=np.int64)
 
 
 def choose_row_filters(tile: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -150,15 +141,13 @@ def choose_row_filters(tile: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     原先 3×H 次 Python 小数组操作在 128×128 tile 上会频繁争抢 GIL，
     是 PXC 编码只有 4 线程扩展性的主因。
     """
-    mod = _modulus(tile.dtype)
-    h, w, c = tile.shape
-    types = np.zeros(h, dtype=np.uint8)
-    out = np.empty_like(tile)
-    best_scores = np.full(h, np.iinfo(np.int64).max, dtype=np.int64)
-    # 一次只保留一个候选数组，避免多份 tile 同时驻留内存。
-    for ft in FILTER_TYPES_FAST:
+    _modulus(tile.dtype)
+    types = np.zeros(tile.shape[0], dtype=np.uint8)
+    out = tile.copy()
+    best_scores = _row_scores(tile)
+    for ft in FILTER_TYPES_FAST[1:]:
         f = filter_tile(tile, ft)
-        scores = _row_scores(f, mod)
+        scores = _row_scores(f)
         better = scores < best_scores
         if better.any():
             best_scores[better] = scores[better]
@@ -173,19 +162,13 @@ def _unfilter_row(
     prev: np.ndarray | None,
     mod: int,
 ) -> np.ndarray:
-    h, w, c = 1, frow.shape[0], frow.shape[1]
-    f = frow.astype(np.int64)
-    if filter_type == FILTER_NONE:
-        return frow.astype(frow.dtype)
-    if filter_type == FILTER_SUB:
-        return (np.cumsum(f, axis=0) % mod).astype(frow.dtype)
     if filter_type == FILTER_UP:
-        if prev is None:
-            return frow.astype(frow.dtype)
-        return ((f + prev.astype(np.int64)) % mod).astype(frow.dtype)
+        return frow if prev is None else np.add(frow, prev)
     if filter_type not in (FILTER_AVG, FILTER_PAETH):
         raise UnsupportedImageError(f"未知滤波类型: {filter_type}")
 
+    w, c = frow.shape
+    f = frow.astype(np.int64)
     out = np.zeros((w, c), dtype=np.int64)
     for x in range(w):
         left = out[x - 1] if x > 0 else np.zeros(c, dtype=np.int64)
@@ -206,14 +189,16 @@ def _unfilter_row(
 def unfilter_rows(filtered: np.ndarray, types: np.ndarray) -> np.ndarray:
     """按每行滤波类型逆滤波。"""
     mod = _modulus(filtered.dtype)
-    h, w, c = filtered.shape
-    if len(types) != h:
+    if len(types) != filtered.shape[0]:
         raise UnsupportedImageError("滤波类型数量与行数不一致")
-    out = np.empty_like(filtered)
-    for y in range(h):
+    out = filtered.copy()
+    types = np.asarray(types)
+    sub = types == FILTER_SUB
+    out[sub] = np.add.accumulate(filtered[sub], axis=1, dtype=filtered.dtype)
+    # NONE and SUB only use samples in their own row. The remaining
+    # filters depend on prior rows and must be applied in order.
+    for y in np.flatnonzero((types != FILTER_NONE) & ~sub):
         ft = int(types[y])
-        if ft not in FILTER_TYPES:
-            raise UnsupportedImageError(f"未知滤波类型: {ft}")
         prev = out[y - 1] if y > 0 else None
         out[y] = _unfilter_row(filtered[y], ft, prev, mod)
     return out

@@ -1,6 +1,6 @@
 # PXCS configuration reference
 
-For **PXCS 1.8.0**. This guide describes the `config.json` in this folder. See [CONFIG.zh-CN.md](CONFIG.zh-CN.md) for Chinese.
+For **PXCS 1.9.0**. This guide describes the `config.json` in this folder. See [CONFIG.zh-CN.md](CONFIG.zh-CN.md) for Chinese.
 
 Edit `config.json` as UTF-8 in a text editor. Use double quotes for keys and strings, and write booleans as `true` or `false`. JSON does not allow comments or trailing commas. The tables give the program defaults.
 
@@ -54,17 +54,21 @@ When several configuration files provide the same key, the highest priority is t
 
 ### Residual codec comparison (`create.residual_codec`)
 
-In a user-reported comparison on the same 52 images (579.76 MiB of input),
-both runs logged 51 delta entries and zero lossy deltas. Times come from the
-final creation summary.
+Across two PNG variant sets (253 images, eight workers), the 1.9.0 PXC encoder
+reduced total creation time from **646.64 s to 222.24 s**, with byte-identical
+entry payloads. Full verification went from 173.04 s to 117.09 s. All 253
+reconstructed images matched the source PNG pixels.
 
-| Residual codec | Total creation time | Archive size | Share of input size |
+In a separate run with 663 images (9.94 GiB) and 2,000 MiB volumes, both archives
+contained zero lossy deltas:
+
+| Residual codec | Total on-disk size | Share of input | Volumes |
 |---|---:|---:|---:|
-| PXC (previous configuration) | 398.16 s | 70.64 MiB | 12.18% |
-| zlib (new default) | 26.92 s | 107.58 MiB | 18.56% |
+| Optimized PXC | 1.72 GiB | 17.32% | 1 |
+| zlib | 2.57 GiB | 25.86% | 2 |
 
-For this collection, zlib took **93.2% less time** (about **14.8× as fast**) and
-added **36.94 MiB** (**52.3%** larger than PXC). Results vary with the input and machine.
+PXC saved **33.0%** on this collection. The PXC log's 5 min 06 s comes from
+the progress display. The 116.23 s zlib summary includes scanning and finalization.
 
 Use the default `zlib` for fast batch creation. If storage matters more, try
 `pxcs create -i "images" -o "images.pxcs" --residual-codec pxc`. Passing a folder

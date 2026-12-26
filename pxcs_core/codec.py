@@ -324,8 +324,7 @@ def encode_zlib_residual(
 ) -> tuple[bytes, ImageData]:
     """快速残差路径：居中/量化后直接 zlib 压缩整张残差数组。
 
-    q=16 的残差大部分是 128，zlib 通常比 PXC tile 快 10 倍以上，
-    体积只大 20–40%。JPEG 差分优先用它；像素无损残差仍走 PXC。
+    直接压缩整帧，省去 PXC 分块和候选试压。体积与耗时取决于残差分布。
 
     只支持 8-bit：``decode_zlib_residual`` 按 uint8 解码，16-bit 残差用这个
     编码器会写出"能创建、解不开"的归档。这里直接拒绝，让调用方回退 PXC。

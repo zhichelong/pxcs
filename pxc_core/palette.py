@@ -23,21 +23,23 @@ def solid_payload(tile: np.ndarray, dtype: np.dtype) -> bytes:
     return tile[0, 0, :].astype(sd).tobytes()
 
 
+def palette_values(flat: np.ndarray) -> np.ndarray:
+    if flat.shape[1] == 1:
+        return flat[:, 0]
+    pixel_bytes = flat.shape[1] * flat.dtype.itemsize
+    # Sorting big-endian integers gives the same byte order as the
+    # original void keys, and NumPy sorts numeric keys much faster.
+    key_dtype = f">u{pixel_bytes}" if pixel_bytes in (2, 4, 8) else f"V{pixel_bytes}"
+    return flat.view(key_dtype).reshape(-1)
+
+
 def build_palette(tile: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """返回 (palette[K,C], inverse[N])，按字典序排序保证确定性。"""
-    flat = _flat(tile)
-    dt = tile.dtype
-    c = tile.shape[2]
-    if dt.kind == "f":
+    if tile.dtype.kind == "f":
         raise UnsupportedImageError("浮点图像不支持 PALETTE 模式")
-    if c == 1:
-        uniq, inv = np.unique(flat[:, 0], return_inverse=True)
-        return uniq.reshape(-1, 1).astype(dt), inv.astype(np.int64)
-    void_dtype = np.dtype((np.void, c * dt.itemsize))
-    packed = flat.view(void_dtype).ravel()
-    uniq_packed, inv = np.unique(packed, return_inverse=True)
-    uniq = uniq_packed.view(dt).reshape(-1, c)
-    return uniq.astype(dt), inv.astype(np.int64)
+    flat = _flat(tile)
+    uniq, inv = np.unique(palette_values(flat), return_inverse=True)
+    return uniq.view(tile.dtype).reshape(-1, tile.shape[2]), inv
 
 
 def _palette_runs(indices: np.ndarray) -> bytes:
@@ -45,13 +47,8 @@ def _palette_runs(indices: np.ndarray) -> bytes:
     if n == 0:
         return b""
     same = indices[1:] == indices[:-1]
-    starts = np.r_[0, np.nonzero(~same)[0] + 1]
-    ends = np.r_[starts[1:], n]
-    parts: list[bytes] = []
-    for start, end in zip(starts.tolist(), ends.tolist()):
-        parts.append(struct.pack("<I", end - start))
-        parts.append(bytes((int(indices[start]),)))
-    return b"".join(parts)
+    starts = np.concatenate(([0], np.flatnonzero(~same) + 1))
+    return _encode_runs(indices[:, None], starts, np.dtype(np.uint8))
 
 
 def palette_payload(
@@ -100,29 +97,19 @@ def decode_palette_payload(
             raise PxcCorruptionError(
                 f"PALETTE 索引长度错误：期望 {n}，实际 {len(body)}"
             )
-        indices = np.frombuffer(body, dtype=np.uint8, count=n).astype(np.int64)
+        indices = np.frombuffer(body, dtype=np.uint8, count=n)
     elif submode == PALETTE_RLE:
-        indices = np.empty(n, dtype=np.int64)
-        offset = 0
-        pos = 0
-        while pos < n:
-            if offset + 5 > len(body):
-                raise PxcCorruptionError("PALETTE RLE 数据不完整")
-            run_len = struct.unpack_from("<I", body, offset)[0]
-            idx = body[offset + 4]
-            offset += 5
-            if run_len == 0 or pos + run_len > n:
-                raise PxcCorruptionError("PALETTE RLE 行程长度非法")
-            indices[pos : pos + run_len] = idx
-            pos += run_len
-        if offset != len(body):
-            raise PxcCorruptionError("PALETTE RLE 存在多余数据")
+        records = _decode_runs(body, np.dtype(np.uint8), 1, n, "PALETTE RLE")
+        indices = records["sample"][:, 0]
     else:
         raise PxcCorruptionError(f"未知 PALETTE 子模式: {submode}")
 
     if indices.size and int(indices.max()) >= k:
         raise PxcCorruptionError("PALETTE 索引越界")
-    return palette[indices].reshape(h, w, c)
+    samples = palette[indices]
+    if submode == PALETTE_RLE:
+        samples = np.repeat(samples, records["length"].astype(np.intp), axis=0)
+    return samples.reshape(h, w, c)
 
 
 def run_payload(tile: np.ndarray, dtype: np.dtype) -> bytes:
@@ -134,14 +121,40 @@ def run_payload(tile: np.ndarray, dtype: np.dtype) -> bytes:
     n = flat.shape[0]
     if n == 0:
         return b""
-    same = np.all(flat[1:] == flat[:-1], axis=1)
-    starts = np.r_[0, np.nonzero(~same)[0] + 1]
-    ends = np.r_[starts[1:], n]
-    parts: list[bytes] = []
-    for start, end in zip(starts.tolist(), ends.tolist()):
-        parts.append(struct.pack("<I", end - start))
-        parts.append(flat[start].astype(sd).tobytes())
-    return b"".join(parts)
+    return _encode_runs(flat, pixel_run_starts(flat), sd)
+
+
+def pixel_run_starts(flat: np.ndarray) -> np.ndarray:
+    samples = palette_values(flat)
+    same = samples[1:] == samples[:-1]
+    return np.concatenate(([0], np.flatnonzero(~same) + 1))
+
+
+def _run_record_dtype(sample_dtype: np.dtype, channels: int) -> np.dtype:
+    return np.dtype([("length", "<u4"), ("sample", sample_dtype, (channels,))])
+
+
+def _encode_runs(samples: np.ndarray, starts: np.ndarray, dtype: np.dtype) -> bytes:
+    records = np.empty(starts.size, dtype=_run_record_dtype(dtype, samples.shape[1]))
+    records["length"] = np.diff(starts, append=samples.shape[0])
+    records["sample"] = samples[starts]
+    return records.tobytes()
+
+
+def _decode_runs(
+    raw: bytes, dtype: np.dtype, channels: int, pixels: int, label: str,
+) -> np.ndarray:
+    layout = _run_record_dtype(dtype, channels)
+    count, remainder = divmod(len(raw), layout.itemsize)
+    if remainder:
+        raise PxcCorruptionError(f"{label} 数据不完整")
+    if count > pixels:
+        raise PxcCorruptionError(f"{label} 存在多余数据")
+    records = np.frombuffer(raw, dtype=layout)
+    lengths = records["length"]
+    if np.any(lengths == 0) or int(lengths.sum(dtype=np.uint64)) != pixels:
+        raise PxcCorruptionError(f"{label} 行程长度非法")
+    return records
 
 
 def decode_run_payload(
@@ -150,23 +163,6 @@ def decode_run_payload(
     dtype: np.dtype,
 ) -> np.ndarray:
     h, w, c = shape
-    n = h * w
-    sd = storage_dtype(dtype)
-    color_bytes = c * sd.itemsize
-    out = np.empty((n, c), dtype=dtype)
-    offset = 0
-    pos = 0
-    while pos < n:
-        if offset + 4 + color_bytes > len(raw):
-            raise PxcCorruptionError("RUN 数据不完整")
-        run_len = struct.unpack_from("<I", raw, offset)[0]
-        offset += 4
-        if run_len == 0 or pos + run_len > n:
-            raise PxcCorruptionError("RUN 行程长度非法")
-        color = np.frombuffer(raw, dtype=sd, count=c, offset=offset).astype(dtype)
-        offset += color_bytes
-        out[pos : pos + run_len, :] = color
-        pos += run_len
-    if offset != len(raw):
-        raise PxcCorruptionError("RUN 存在多余数据")
-    return out.reshape(h, w, c)
+    records = _decode_runs(raw, storage_dtype(dtype), c, h * w, "RUN")
+    samples = np.repeat(records["sample"], records["length"].astype(np.intp), axis=0)
+    return samples.reshape(shape).astype(dtype, copy=False)

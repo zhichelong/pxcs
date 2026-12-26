@@ -78,11 +78,13 @@ from .image_io import (
     storage_dtype,
 )
 from .palette import (
+    _encode_runs,
+    _palette_runs,
     build_palette,
     decode_palette_payload,
     decode_run_payload,
-    palette_payload,
-    run_payload,
+    palette_values,
+    pixel_run_starts,
     solid_payload,
 )
 from .predictor import decode_residuals, encode_residuals, residual_storage_dtype
@@ -119,6 +121,9 @@ class TileStats:
 
 
 def _compress(raw: bytes) -> tuple[bytes, int]:
+    # A zlib stream needs at least eight bytes, even for empty input.
+    if len(raw) <= 8:
+        return raw, 0
     comp = zlib.compress(raw, ZLIB_LEVEL)
     if len(comp) < len(raw):
         return comp, FLAG_PAYLOAD_ZLIB
@@ -127,14 +132,15 @@ def _compress(raw: bytes) -> tuple[bytes, int]:
 
 def _make_record(mode: int, submode: int, raw: bytes) -> TileRecord:
     stored, flags = _compress(raw)
+    raw_crc = crc32(raw)
     return TileRecord(
         mode=mode,
         submode=submode,
         flags=flags,
         raw_len=len(raw),
         comp_len=len(stored),
-        raw_crc=crc32(raw),
-        payload_crc=crc32(stored),
+        raw_crc=raw_crc,
+        payload_crc=crc32(stored) if flags else raw_crc,
         payload=stored,
     )
 
@@ -144,18 +150,19 @@ def _candidate_cost(rec: TileRecord) -> tuple[int, int, int]:
     return (TILE_HEADER_SIZE + rec.comp_len, TILE_MODE_ORDER.index(rec.mode), rec.submode)
 
 
-def _sample_unique_count(tile: np.ndarray, max_count: int = 257) -> int:
-    """快速估计 tile 的颜色数；采样结果 > max_count 时可直接判定超过上限。"""
-    c = tile.shape[2]
-    sample = tile[::4, ::4, :]
-    flat = np.ascontiguousarray(sample).reshape(-1, c)
-    if c == 1:
-        return int(np.unique(flat[:, 0]).size)
-    sd = tile.dtype.itemsize
-    void_dtype = np.dtype((np.void, c * sd))
-    packed = flat.view(void_dtype).ravel()
-    return int(np.unique(packed).size)
+def _sample_unique_count(tile: np.ndarray) -> int:
+    sample = np.ascontiguousarray(tile[::4, ::4])
+    flat = sample.reshape(-1, sample.shape[2])
+    return int(np.unique(palette_values(flat)).size)
 
+
+def _is_solid(tile: np.ndarray) -> bool:
+    pixel_bytes = tile.shape[2] * tile.dtype.itemsize
+    if (tile.dtype.kind in "ui" and pixel_bytes in (1, 2, 4, 8)
+            and tile.strides[2] == tile.dtype.itemsize):
+        pixels = tile.view(f"u{pixel_bytes}")
+        return bool(np.all(pixels == pixels[0, 0, 0]))
+    return bool(np.all(tile == tile[0, 0]))
 
 
 def encode_tile(tile: np.ndarray) -> TileRecord:
@@ -168,14 +175,18 @@ def encode_tile(tile: np.ndarray) -> TileRecord:
     dtype = tile.dtype
     records: list[TileRecord] = []
 
-    # SOLID
-    if h and w:
-        first = tile[0, 0]
-        if bool(np.all(tile == first)):
-            records.append(_make_record(TILE_MODE_SOLID, 0, solid_payload(tile, dtype)))
+    # At up to eight bytes, SOLID cannot be beaten by a zlib stream.
+    # Uncompressed alternatives are at least as large and lose the tie.
+    if _is_solid(tile):
+        solid = _make_record(TILE_MODE_SOLID, 0, solid_payload(tile, dtype))
+        if solid.comp_len <= 8:
+            return solid
+        records.append(solid)
 
+    tile = np.ascontiguousarray(tile)
     # PALETTE（浮点不支持）。先用 1/16 采样排除颜色很多的照片 tile。
-    if dtype.kind != "f" and _sample_unique_count(tile) <= 256:
+    gray8 = c == 1 and dtype == np.dtype(np.uint8)
+    if dtype.kind != "f" and (gray8 or _sample_unique_count(tile) <= 256):
         try:
             palette, inverse = build_palette(tile)
             k = palette.shape[0]
@@ -187,7 +198,7 @@ def encode_tile(tile: np.ndarray) -> TileRecord:
                 plain = head + entries + inverse.astype(np.uint8).tobytes()
                 records.append(_make_record(TILE_MODE_PALETTE, PALETTE_PLAIN, plain))
                 # 索引 RLE
-                rle_body = _palette_runs_public(inverse)
+                rle_body = _palette_runs(inverse)
                 rle = head + entries + rle_body
                 records.append(_make_record(TILE_MODE_PALETTE, PALETTE_RLE, rle))
         except (UnsupportedImageError, ValueError):
@@ -203,41 +214,31 @@ def encode_tile(tile: np.ndarray) -> TileRecord:
 
     # RUN：只有行程数不太多时才值得试；照片通常 runs≈像素数，可直接跳过。
     if dtype.kind != "f":
-        flat = np.ascontiguousarray(tile).reshape(-1, c)
+        flat = tile.reshape(-1, c)
         if flat.shape[0] > 1:
-            same = np.all(flat[1:] == flat[:-1], axis=1)
-            runs = 1 + int(np.count_nonzero(~same))
-            if runs <= max(8, flat.shape[0] // 4):
-                try:
-                    records.append(_make_record(TILE_MODE_RUN, 0, run_payload(tile, dtype)))
-                except UnsupportedImageError:
-                    pass
+            starts = pixel_run_starts(flat)
+            if starts.size <= max(8, flat.shape[0] // 4):
+                raw = _encode_runs(flat, starts, storage_dtype(dtype))
+                records.append(_make_record(TILE_MODE_RUN, 0, raw))
 
     # FILTER：PNG 风格的逐行滤波（行类型 + 滤波数据）
     if dtype in (np.dtype(np.uint8), np.dtype(np.uint16)):
         try:
             types, filtered = choose_row_filters(tile)
             sd = storage_dtype(dtype)
-            payload = bytes(types.tobytes()) + filtered.astype(sd).tobytes()
+            payload = types.tobytes() + filtered.astype(sd, copy=False).tobytes()
             records.append(_make_record(TILE_MODE_FILTER, 0, payload))
         except (UnsupportedImageError, ValueError):
             pass
 
     # RAW
     sd = storage_dtype(dtype)
-    raw = tile.astype(sd).tobytes()
+    raw = tile.astype(sd, copy=False).tobytes()
     records.append(_make_record(TILE_MODE_RAW, 0, raw))
 
     if not records:
         raise UnsupportedImageError("没有可用的 tile 编码模式")
     return min(records, key=_candidate_cost)
-
-
-def _palette_runs_public(indices: np.ndarray) -> bytes:
-    """复用 palette 模块的 RLE 逻辑；输入是索引数组。"""
-    from .palette import _palette_runs
-
-    return _palette_runs(indices)
 
 
 def _tile_shape(
@@ -323,8 +324,8 @@ def _decode_tile(rec: TileRecord, shape: tuple[int, int, int], dtype: np.dtype) 
     if rec.mode == TILE_MODE_SOLID:
         if rec.raw_len != c * sd.itemsize:
             raise PxcCorruptionError("SOLID payload 长度错误")
-        color = np.frombuffer(rec.payload, dtype=sd, count=c).astype(dtype)
-        return np.broadcast_to(color, shape).copy()
+        color = np.frombuffer(rec.payload, dtype=sd, count=c)
+        return np.broadcast_to(color, shape)
 
     if rec.mode == TILE_MODE_PALETTE:
         return decode_palette_payload(rec.payload, shape, dtype, rec.submode)
@@ -350,7 +351,7 @@ def _decode_tile(rec: TileRecord, shape: tuple[int, int, int], dtype: np.dtype) 
         arr = np.frombuffer(
             rec.payload, dtype=sd, count=n * c, offset=h
         ).reshape(shape)
-        return unfilter_rows(arr.astype(dtype), types)
+        return unfilter_rows(arr.astype(dtype, copy=False), types)
 
     if rec.mode == TILE_MODE_RAW:
         expected = n * c * sd.itemsize
@@ -359,7 +360,7 @@ def _decode_tile(rec: TileRecord, shape: tuple[int, int, int], dtype: np.dtype) 
                 f"RAW payload 长度错误：期望 {expected}，实际 {rec.raw_len}"
             )
         arr = np.frombuffer(rec.payload, dtype=sd, count=n * c).reshape(shape)
-        return arr.astype(dtype)
+        return arr.astype(dtype, copy=False)
 
     raise PxcCorruptionError(f"未知 tile 模式: {rec.mode}")
 
@@ -395,7 +396,7 @@ def decode_tiles(
     if tile_count > 10_000_000:
         raise PxcCorruptionError("DATA tile 数量异常")
 
-    data = np.zeros((height, width, channels), dtype=dtype)
+    data = np.empty((height, width, channels), dtype=dtype)
     offset = DATA_HEADER_SIZE
     for idx in range(tile_count):
         y0, y1, x0, x1, th, tw = _tile_shape(idx, tiles_x, tile_size, width, height)
@@ -415,7 +416,8 @@ def decode_tiles(
             )
         stored = payload[offset : offset + comp_len]
         offset += comp_len
-        if crc32(stored) != payload_crc:
+        stored_crc = crc32(stored)
+        if stored_crc != payload_crc:
             raise PxcCorruptionError("tile payload CRC 校验失败")
         if flags & ~FLAG_PAYLOAD_ZLIB:
             raise PxcCorruptionError(f"tile flags 含未知位: {flags}")
@@ -425,13 +427,15 @@ def decode_tiles(
             raw = decompress_bounded(
                 stored, limit=raw_len, expected=raw_len, label="tile"
             )
+            actual_raw_crc = crc32(raw)
         else:
             raw = stored
+            actual_raw_crc = stored_crc
         if len(raw) != raw_len:
             raise PxcCorruptionError(
                 f"tile 解压长度错误：期望 {raw_len}，实际 {len(raw)}"
             )
-        if crc32(raw) != raw_crc:
+        if actual_raw_crc != raw_crc:
             raise PxcCorruptionError("tile 原始数据 CRC 校验失败")
         if mode not in TILE_MODE_NAMES:
             raise PxcCorruptionError(f"未知 tile 模式 {mode}")

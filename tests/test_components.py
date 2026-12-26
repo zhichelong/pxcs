@@ -1,6 +1,7 @@
 """算法组件单元测试：MED、PALETTE、RUN、逐行滤波。"""
 from __future__ import annotations
 
+import struct
 import sys
 import unittest
 from pathlib import Path
@@ -11,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from pxc_core.errors import PxcCorruptionError
 from pxc_core.filters import (
     FILTER_AVG,
     FILTER_NONE,
@@ -58,6 +60,18 @@ class PredictorTest(unittest.TestCase):
                 raw, _ = encode_residuals(tile)
                 out = decode_residuals(raw, shape, np.dtype(dtype))
                 np.testing.assert_array_equal(out, tile)
+
+    def test_med_signed_extremes_and_malformed_residual(self) -> None:
+        info = np.iinfo(np.int32)
+        tile = np.array([
+            [[info.min], [info.max], [info.min]],
+            [[info.max], [info.min], [info.max]],
+        ], dtype=np.int32)
+        raw, _ = encode_residuals(tile)
+        np.testing.assert_array_equal(decode_residuals(raw, tile.shape, tile.dtype), tile)
+        damaged = struct.pack("<Q", (1 << 64) - 1) + raw[8:]
+        with self.assertRaises(PxcCorruptionError):
+            decode_residuals(damaged, tile.shape, tile.dtype)
 
     def test_med_gradient(self) -> None:
         y, x = np.mgrid[0:64, 0:80]
@@ -107,6 +121,16 @@ class PaletteRunTest(unittest.TestCase):
         out = decode_run_payload(raw, tile.shape, np.dtype(np.uint16))
         np.testing.assert_array_equal(out, tile)
 
+    def test_run_lengths_checked_before_expansion(self) -> None:
+        for lengths in ((0, 4), (3, 2), (0xFFFFFFFF, 5)):
+            with self.subTest(lengths=lengths):
+                body = b"".join(struct.pack("<IB", length, 0) for length in lengths)
+                with self.assertRaises(PxcCorruptionError):
+                    decode_run_payload(body, (2, 2, 1), np.dtype(np.uint8))
+                with self.assertRaises(PxcCorruptionError):
+                    decode_palette_payload(b"\x01\x00\x00" + body, (2, 2, 1),
+                                           np.dtype(np.uint8), PALETTE_RLE)
+
 
 class FilterTest(unittest.TestCase):
     def test_filter_all_types_uint8(self) -> None:
@@ -143,6 +167,13 @@ class FilterTest(unittest.TestCase):
                 types, filtered = choose_row_filters(tile)
                 out = unfilter_rows(filtered, types)
                 np.testing.assert_array_equal(out, tile)
+
+    def test_mixed_legacy_row_filters(self) -> None:
+        tile = np.arange(5 * 7 * 2, dtype=np.uint16).reshape(5, 7, 2) * 50000
+        types = np.array([FILTER_NONE, FILTER_SUB, FILTER_PAETH, FILTER_UP, FILTER_AVG],
+                         dtype=np.uint8)
+        filtered = np.stack([filter_tile(tile, int(ft))[row] for row, ft in enumerate(types)])
+        np.testing.assert_array_equal(unfilter_rows(filtered, types), tile)
 
     def test_specific_filter_modes(self) -> None:
         tile = np.arange(5 * 7 * 2, dtype=np.uint8).reshape(5, 7, 2) % 199
